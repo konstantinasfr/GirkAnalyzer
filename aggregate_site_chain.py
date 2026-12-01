@@ -21,7 +21,17 @@ USAGE
         [--max_above 5] [--max_below 3] [--max_sf 5] [--window N] [--include_frame0]
         [--start_frames starts.csv] [--eq_max_slope 0.5] [--eq_window_ns 30] [--include_preequil]
         [--crowded N]   (crowding checks: N+ other K+ = crowded; default 3 for G2, 4 otherwise)
+        [--stride N [--stride_min_frames M]]
 Each system folder is aggregated on its own, for every <settings> folder found in its runs.
+
+COARSER TIME RESOLUTION  --stride N keeps only every N-th frame of the trajectory (frame % N == 0),
+renumbers the kept frames 0, 1, 2 ... and rebuilds the stays from them: a stay = >= M kept frames in a
+row closest to the same residue (M = --stride_min_frames, default: the settings' min_duration / N,
+rounded, at least 2). Everything else (visits, hand-over, occupancy, plots) is the same analysis with
+frame duration dt x N and occupancy / hand-over hold = M frames, window 1. E.g. G12 at 0.075 ns with
+--stride 5 -> 0.375 ns frames, stays >= 2 frames (0.75 ns), comparable with G2 (0.4 ns, d2).
+Output: <base>/aggregated_site_chain/<settings>_stride<N>/ . The per-run CSVs are not changed.
+    python3 aggregate_site_chain.py /path/girk_analyser_results/G12 --stride 5
 """
 
 import argparse
@@ -35,6 +45,73 @@ from analysis.site_chain import (OUT_FOLDER, add_analysis_args, analyze_all, def
                                  read_csv_or_empty)
 
 FRAME_DURATION = {"G2": 0.4}                 # ns per frame; everything else 0.075
+STAY_COLS = ["run", "event", "residue_id", "residue_pdb", "resname", "ring", "start_frame", "end_frame"]
+
+
+def subsample(data, stride, min_frames):
+    """Keep every stride-th frame (frame % stride == 0), renumber them frame // stride and rebuild the
+    stays from the kept frames' contacts (>= min_frames in a row on the same residue)."""
+    fr = data["frames"]
+    fr = fr[fr["frame"] % stride == 0].copy()
+    fr["frame"] = fr["frame"] // stride
+    ev = data["events"].copy()
+    ev["end_1"] = -(-ev["end_1"] // stride)                      # first kept frame >= end_1
+    ev["end_2"] = ev["end_2"] // stride                          # last kept frame <= end_2
+    # ions faster than one coarse frame (no two kept frames inside end_1..end_2): keep them, as a coarse
+    # trajectory would show them, with a 1-frame transit (end_1 // stride -> +1) and no contact (no visit)
+    fast = ev["end_2"] <= ev["end_1"]
+    if fast.any():
+        orig = data["frames"]
+        add = []
+        for e in ev[fast].itertuples():
+            k = int(data["events"].loc[e.Index, "end_1"]) // stride
+            g = orig[(orig["run"] == e.run) & (orig["event"] == e.event)].sort_values("frame")
+            if not len(g):
+                continue
+            fr = fr[~((fr["run"] == e.run) & (fr["event"] == e.event))]
+            for i, src in ((0, g.iloc[0]), (1, g.iloc[-1])):
+                row = src.copy()
+                row["frame"], row["contact"] = k + i, ""
+                add.append(row)
+            ev.loc[e.Index, ["end_1", "end_2"]] = [k, k + 1]
+        if add:
+            fr = pd.concat([fr, pd.DataFrame(add)], ignore_index=True)
+        print(f"  [stride] {int(fast.sum())} ions faster than one coarse frame kept with a 1-frame transit, no visit")
+    # residue details of each contact label, from the original stays
+    from analysis.site_chain import site_label
+    st0 = data["stays"]
+    info = {site_label(r.residue_pdb, r.resname): (r.residue_id, r.residue_pdb, r.resname, r.ring)
+            for r in st0.drop_duplicates(["residue_pdb", "resname"]).itertuples()}
+    one = {"E": ("GLU", "GLU"), "D": ("ASP", "GLU"), "N": ("ASN", "LOWER"), "Q": ("GLN", "GLU")}
+    stays, missing = [], set()
+    for (run, event), g in fr.groupby(["run", "event"], sort=False):
+        g = g.sort_values("frame")
+        c, f = g["contact"].fillna("").astype(str).to_numpy(), g["frame"].to_numpy()
+        i = 0
+        while i < len(c):
+            j = i
+            while j + 1 < len(c) and c[j + 1] == c[i] and f[j + 1] == f[j] + 1:
+                j += 1
+            if c[i] and j - i + 1 >= min_frames:
+                if c[i] not in info:
+                    missing.add(c[i])
+                    rn, ring = one.get(c[i][0], ("UNK", "LOWER"))
+                    info[c[i]] = (-1, c[i][1:], rn, ring)
+                rid, pdb, rn, ring = info[c[i]]
+                stays.append(dict(run=run, event=event, residue_id=rid, residue_pdb=pdb, resname=rn,
+                                  ring=ring, start_frame=int(f[i]), end_frame=int(f[j])))
+            i = j + 1
+    if missing:
+        print(f"  [stride] contact labels with no stay at full resolution (residue id unknown): {sorted(missing)}")
+    out = dict(data, frames=fr, events=ev, stays=pd.DataFrame(stays, columns=STAY_COLS))
+    if data.get("rmsd") is not None:
+        r = data["rmsd"]
+        r = r[r["frame"] % stride == 0].copy()
+        r["frame"] = r["frame"] // stride
+        out["rmsd"] = r
+    print(f"  [stride {stride}] frames {len(data['frames'])} -> {len(fr)}, stays {len(st0)} -> {len(stays)}"
+          f" (>= {min_frames} kept frames)")
+    return out
 
 
 def settings_folders(base):
@@ -77,6 +154,10 @@ def main():
     p.add_argument("bases", nargs="+", help="system folders holding RUN*/")
     add_analysis_args(p)
     p.add_argument("--start_frames", help="CSV with columns run,start_frame: equilibration start of those runs")
+    p.add_argument("--stride", type=int, default=1,
+                   help="keep only every N-th frame (coarser time resolution, see COARSER TIME RESOLUTION)")
+    p.add_argument("--stride_min_frames", type=int, default=None,
+                   help="with --stride: frames in a row for a stay (default: min_duration / stride, at least 2)")
     args = p.parse_args()
     starts = None
     if args.start_frames:
@@ -93,7 +174,23 @@ def main():
             data = load(base, settings)
             if data is None:
                 continue
-            out = base / f"aggregated_{OUT_FOLDER}" / settings
+            occ_frames, starts_used, tag = int(settings.split("_d")[-1]), starts, settings
+            if args.stride > 1:
+                # equilibration start from the FULL-resolution RMSD, so the same ions are analysed
+                from analysis.site_chain import equilibration
+                import tempfile
+                eq_full = equilibration(data["rmsd"], dt, Path(tempfile.mkdtemp()),
+                                        args.eq_max_slope, args.eq_window_ns, starts) \
+                    if data.get("rmsd") is not None else dict(starts or {})
+                m = args.stride_min_frames or max(2, int(round(occ_frames / args.stride)))
+                print(f"\n{system} {settings}: every {args.stride}th frame ({dt * args.stride:g} ns), stays >= {m} frames")
+                data = subsample(data, args.stride, m)
+                dt, occ_frames, tag = dt * args.stride, m, f"{settings}_stride{args.stride}"
+                if args.window is None:
+                    window = 1
+                # first kept frame at or after the full-resolution start
+                starts_used = {int(r): -(-int(f) // args.stride) for r, f in eq_full.items()} or None
+            out = base / f"aggregated_{OUT_FOLDER}" / tag
             out.mkdir(parents=True, exist_ok=True)
             for k in ("frames", "stays", "events"):
                 data[k].to_csv(out / f"{k}_all.csv", index=False)
@@ -104,9 +201,10 @@ def main():
                             models=args.models, max_above=args.max_above, max_below=args.max_below,
                             max_sf=args.max_sf, include_frame0=args.include_frame0, rmsd=data["rmsd"],
                             eq_max_slope=args.eq_max_slope,
-                            eq_window_ns=args.eq_window_ns, start_frames=starts,
+                            eq_window_ns=args.eq_window_ns, start_frames=starts_used,
                             include_preequil=args.include_preequil, crowded=crowded,
-                            occ_frames=int(settings.split("_d")[-1]))   # occupancy: as long as a stay
+                            occ_frames=occ_frames)   # occupancy / hand-over hold: as long as a stay
+            dt = FRAME_DURATION.get(system.upper(), 0.075)
 
 
 if __name__ == "__main__":
