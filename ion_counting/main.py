@@ -1,28 +1,3 @@
-"""
-run_counting.py - the ion counting part of GirkAnalyzer's main.py, on its own.
-
-Everything in analysis/ is copied UNCHANGED from GirkAnalyzer/analysis/.
-This file contains only the lines of main.py that call those modules, in the
-same order:
-
-  1. subunit check                 (analysis/validate_subunits.py)
-  2. Channel 1-4                   (analysis/channels.py)
-  3. ion counting + gate distances (analysis/ion_analysis.py, IonPermeationAnalysis)
-     with the analyzer_state.pkl save / reload (analysis/analyzer_utils.py)
-  4. untracked cavity ions         (analysis/untracked_cavity_ions.py)
-  5. cavity occupancy              (analysis/cavity_occupancy_analysis.py)
-  6. SF occupancy                  (analysis/sf_occupancy.py)
-
-Only the residue config at the top is new (current residue numbering).
-
-Usage:
-    python3 run_counting.py --top com_4fs.prmtop --traj protein.nc --results_dir results/RUN1
-
-Across runs (results_dir/<system>/RUN*/), with the copied scripts:
-    python3 analyze_permeation_summary.py results/<system> --frame_duration 0.075
-    python3 aggregate_cavity_occupancy.py results/<system> --threshold 3.0 --output_dir results/<system>/cavity_occupancy
-    python3 aggregate_sf_occupancy.py results/<system> --frame_duration 0.075
-"""
 import MDAnalysis as mda
 import argparse
 import warnings
@@ -31,18 +6,10 @@ from pathlib import Path
 from analysis.channels import Channel
 from analysis.ion_analysis import IonPermeationAnalysis
 
-
 def main():
-    parser = argparse.ArgumentParser(description="GirkAnalyzer ion counting, gate distances and occupancy.")
-    parser.add_argument("--top", required=True, help="topology, e.g. com_4fs.prmtop")
-    parser.add_argument("--traj", required=True, help="trajectory, e.g. protein.nc")
-    parser.add_argument("--results_dir", required=True, help="output folder of this run, e.g. results/G12/RUN1")
-    parser.add_argument("--channel_type", default="NEW",
-                        help="system name; only used for labels and the subunit check "
-                             "(names starting with G12 are checked as GIRK1/GIRK2 heteromers)")
+    parser = argparse.ArgumentParser(description="Run dual-channel ion permeation analysis.")
+    parser.add_argument("--channel_type", default="G2_WAT")
     parser.add_argument("--run_number", default=1)
-    parser.add_argument("--frame_duration", type=float, default=0.075,
-                        help="ns per frame (main.py: G12 systems 0.075, G2 0.4)")
     parser.add_argument("--force_pkl_generation", action="store_true",
                         help="ignore analyzer_state.pkl and redo the trajectory pass (ion region tracking, "
                              "permeation events, gate diameters); the new state overwrites the pkl. Also "
@@ -53,69 +20,64 @@ def main():
                         help="run even if the subunit check fails (gate columns A_C/B_D may then "
                              "not be subunits A-C/B-D, and GIRK1 may not be in B_D)")
     args = parser.parse_args()
-
     run_number = args.run_number
+
+
     channel_type = args.channel_type
-    frame_duration = args.frame_duration
     print(f"Running analysis for channel type: {channel_type}")
+    if args.channel_type == "G2_WAT":
+        # SF tube 100-106, 424-430, 748-754, 1072-1078 (T154 to R160)
+        upper1 = [105, 429, 753, 1077]  # Y after GYG
+        lower1 = [100, 424, 748, 1072]  #sf_residues
 
-    # ======================================================================
-    # RESIDUE CONFIG (current numbering)
-    #   SF tube       100-106, 424-430, 748-754, 1072-1078  (T154 .. R160)
-    #   HBC           138 462 786 1110
-    #   Upper G-loop  265 589 913 1237
-    #   Lower G-loop  259 583 907 1231
-    #   Glu           98 422 746 1070
-    #   Asn           130 454 778 1102
-    # Diagonal pairs / subunit letters: chains 1-3 = A_C, chains 2-4 = B_D
-    # (the subunit check below verifies they are real diagonals; if it fails,
-    # reorder the pairs and subunit_groups).
-    # ======================================================================
-    upper1 = [105, 429, 753, 1077]   # Y after GYG (Y159)
-    lower1 = [100, 424, 748, 1072]   # sf_residues (T154)
+        upper2 = [100, 424, 748, 1072]  #sf_residues
+        lower2 = [130, 454, 778, 1102] #asn_residues
 
-    upper2 = [100, 424, 748, 1072]   # sf_residues
-    lower2 = [130, 454, 778, 1102]   # asn_residues
+        upper3 = [130, 454, 778, 1102] #asn_residues
+        lower3 = [138, 462, 786, 1110] #hbc_residues
 
-    upper3 = [130, 454, 778, 1102]   # asn_residues
-    lower3 = [138, 462, 786, 1110]   # hbc_residues
+        upper4 = [138, 462, 786, 1110] #hbc_residues
+        lower4 = [265, 589, 913, 1237] #upper gloop
 
-    upper4 = [138, 462, 786, 1110]   # hbc_residues
-    lower4 = [265, 589, 913, 1237]   # upper gloop
+        hbc_residues = [138, 462, 786, 1110]
+        hbc_diagonal_pairs = [(138, 786), (462, 1110)]
 
-    hbc_residues = [138, 462, 786, 1110]
-    hbc_diagonal_pairs = [(138, 786), (462, 1110)]
+        upper_gl_residues = [265, 589, 913, 1237]
+        upper_gl_diagonal_pairs = [(265, 913), (589, 1237)]
 
-    upper_gl_residues = [265, 589, 913, 1237]
-    upper_gl_diagonal_pairs = [(265, 913), (589, 1237)]
+        lower_gl_residues = [259, 583, 907, 1231]
+        lower_gl_diagonal_pairs = [(259, 907), (583, 1231)]
 
-    lower_gl_residues = [259, 583, 907, 1231]
-    lower_gl_diagonal_pairs = [(259, 907), (583, 1231)]
+        glu_residues = [98, 422, 746, 1070]
+        glu_residues_pairs = [(98, 746), (422, 1070)]
 
-    sf_low_res_residues = [100, 424, 748, 1072]
-    sf_low_res_diagonal_pairs = [(100, 748), (424, 1072)]
+        asn_residues = [130, 454, 778, 1102]
+        asn_residues_pairs = [(130, 778), (454, 1102)]
 
-    glu_residues = [98, 422, 746, 1070]
-    glu_residues_pairs = [(98, 746), (422, 1070)]
+        subunit_groups = {
+            'A': [98, 130],  # GLU and ASN/ASP of subunit A
+            'B': [422, 454],
+            'C': [746, 778],
+            'D': [1070, 1102]
+        }
+        sf_residues = [100, 424, 748, 1072]
+        frame_duration = 0.075
 
-    asn_residues = [130, 454, 778, 1102]
-    asn_residues_pairs = [(130, 778), (454, 1102)]
+        sf_low_res_residues = [100, 424, 748, 1072]
+        sf_low_res_diagonal_pairs = [(100, 748), (424, 1072)]
 
-    subunit_groups = {
-        'A': [98, 130],     # GLU and ASN/ASP of subunit A
-        'B': [422, 454],
-        'C': [746, 778],
-        'D': [1070, 1102]
-    }
-    sf_residues = [100, 424, 748, 1072]
+        start_frame = 0
+        end_frame = 6799
 
-    top_file = Path(args.top)
-    traj_file = Path(args.traj)
-    results_dir = Path(args.results_dir)
-    results_dir.mkdir(parents=True, exist_ok=True)
+        data_dir =    Path("/media/ziyue/0ee8ca64-ce91-46ac-a5e9-713084eedfed/Solomon/GIRK2_Wat/4fs (noCLRnoWAT)/output")
+        top_file =    data_dir / f"RUN{run_number}" / "com_4fs.prmtop"
+        traj_file =   data_dir / f"RUN{run_number}" / "protein.nc"
+        results_dir = data_dir / "girk_analyser_results" / f"RUN{run_number}"
+        results_dir.mkdir(parents=True, exist_ok=True)
+
 
 #########################################################################################
-# from here on: main.py
+
 
     from analysis.analyzer_utils import save_analyzer_state, load_analyzer_state, restore_analyzer_from_state
     u = mda.Universe(top_file, traj_file)
@@ -151,7 +113,9 @@ def main():
     results_dir.mkdir(exist_ok=True)
 
     start_frame = 0
+
     end_frame = len(u.trajectory) - 1
+
     print(f"Using end_frame = {end_frame} (last frame of trajectory)")
 
     ch1 = Channel(u, upper1, lower1, num=1, radius=2.5)
@@ -237,6 +201,7 @@ def main():
     # (no trajectory reading), and the frame each permeating ion leaves the SF (end_1).
     # -> sf_occupancy/ (per-frame CSV, summary JSON, time series). Aggregate over runs with
     # aggregate_sf_occupancy.py (mean occupancy vs permeations, occupancy distribution, 50 ns windows).
+    # (needs analyzer.permeation_events: the saved-state / IonPermeationAnalysis block above)
     from analysis.sf_occupancy import run_sf_occupancy_analysis
     run_sf_occupancy_analysis(
         ion_region_tracking=analyzer.ion_region_tracking,
@@ -248,7 +213,6 @@ def main():
         frame_duration=frame_duration,
         force_rerun=args.force_pkl_generation
     )
-
 
 if __name__ == "__main__":
     main()
