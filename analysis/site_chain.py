@@ -924,6 +924,8 @@ def visit_table(events, visits_site, sites, max_k, visit=0):
     target = [here.get((r, e, visit), EXIT) for r, e in keys]
     if visit == 0:
         total = ev["sf_count"].to_numpy()
+    elif v is None or not len(ev):                # no ion reached this visit (e.g. a run with no visits)
+        total = []
     else:
         tot = v["above"] + v["below"]
         total = [tot[(r, e, visit - 1)] for r, e in keys]
@@ -1123,6 +1125,8 @@ def visit_k_time_table(events, visits_site, max_k, dt, visit=0):
     keys = list(zip(ev["run"], ev["event"]))
     if visit == 0:
         total = ev["sf_count"].to_numpy()
+    elif v is None or not len(ev):                # no ion reached this visit (e.g. a run with no visits)
+        total = []
     else:
         tot = v["above"] + v["below"]
         total = [tot[(r, e, visit - 1)] for r, e in keys]
@@ -3498,6 +3502,13 @@ def analyze_model(visits, events, out_dir, head, frame_duration, model="residue"
     ev_out["residue_ns"] = ev_out["residue_frames"] * dt
     ev_out["moving_ns"] = ev_out["moving_frames"] * dt
     ev_out.to_csv(out_dir / "events.csv", index=False, float_format="%.3f")
+    if not len(visits):                          # every ion left without a residue visit: no tables / plots
+        rep("")
+        rep(f"site_chain: no residue visits in {head} ({len(events)} ions, all left the cavity without one); "
+            "visits.csv and events.csv written, per-visit tables and plots skipped")
+        rep.write(out_dir / "summary.txt")
+        print(f"\nsite_chain: {head} has no residue visits; results in {out_dir}")
+        return st
     n_perm = f"{len(events)} permeating ions"
     head = f"{head[:-1]}, {n_perm})" if head.endswith(")") else f"{head} ({n_perm})"   # plot titles
     busy = len(sites) > 5                        # 8 residues: only the main hops drawn
