@@ -217,4 +217,6 @@ python3 aggregate_site_chain.py /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48
 python3 aggregate_site_chain.py /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_GAT
 python3 aggregate_site_chain.py /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_E141Q
 python3 aggregate_site_chain.py /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_D173N --crowded 3
+python3 aggregate_site_chain.py /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_E141Q_4fs
+python3 aggregate_site_chain.py /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_D173N_4fs
 '''

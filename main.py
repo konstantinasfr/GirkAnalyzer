@@ -1718,7 +1718,7 @@ def main():
     #     force_rerun=True,
     # )
 
-    # (uses the SF cylinder ch1: rerun after an SF residue fix, e.g. with --force_pkl_generation)
+    # # (uses the SF cylinder ch1: rerun after an SF residue fix, e.g. with --force_pkl_generation)
     # from analysis.cavity_occupancy_analysis import run_cavity_occupancy_analysis
     # run_cavity_occupancy_analysis(
     #     u, ch2, analyzer.permeation_events,
@@ -2140,37 +2140,37 @@ def main():
     #     drop_girk1=(args.channel_type == "G12")   # also the potential without E141 and without D173
     # )
 
-    # GLU IONS + H-BONDS: per frame and cavity Glu (glu_residues), its side chain-side chain H-bonds
-    # with the 4 partners (GIRK2 S148 W106 Q176 N184, GIRK1 F137 W95 Q165 D173) and the K+ within
-    # 3.5 A of any Glu atom / of its carboxylate O. The H-bonds are READ from hbond_by_cavity_ions/
-    # (run main.py --hbond_cavity_pairs first; it stops and prints the command if any are missing).
-    # -> glu_ion_hbond/<GLU>/ (cached; --force_pkl_generation redoes it); pool with
-    # aggregate_glu_ion_hbond.py.
-    from analysis.glu_ion_hbond import run_glu_ion_hbond
-    run_glu_ion_hbond(
-        u=u, results_dir=results_dir, channel_type=args.channel_type,
-        glu_residues=glu_residues, channel1=ch1, channel2=ch2,
-        start_frame=start_frame, end_frame=end_frame,
-        run_number=run_number, force_rerun=args.force_pkl_generation,
-    )
-
-    # # SITE-TO-SITE CHAIN: every permeating ion as visits to the GLU / ASN-ASP residues,
-    # # state = residue | K+ above | K+ below when it leaves; network, exit by K+ counts
-    # # (real and control), crowding checks, Markov tests. Only ions entering after the
-    # # protein has equilibrated (fitted Ca RMSD flat) are analysed. Stays >= 10 frames
-    # # for G12, 2 for G2. -> site_chain/t3.5_d10/ (G2: t3.5_d2/); pool the runs with
-    # # aggregate_site_chain.py. Needs ch1 / ch2 (regions 1 and 2) for the K+ counts.
-    # from analysis.site_chain import run_site_chain
-    # run_site_chain(
-    #     u, analyzer.permeation_events, asn_residues, glu_residues,
-    #     channel1=ch1, channel2=ch2,
-    #     results_dir=results_dir,
-    #     run=run_number,
-    #     channel_type=channel_type,
-    #     frame_duration=frame_duration,
-    #     analysis_start_frame=start_frame,
-    #     force_rerun=args.force_pkl_generation   # recollect the frames (reads the trajectory again)
+    # # GLU IONS + H-BONDS: per frame and cavity Glu (glu_residues), its side chain-side chain H-bonds
+    # # with the 4 partners (GIRK2 S148 W106 Q176 N184, GIRK1 F137 W95 Q165 D173) and the K+ within
+    # # 3.5 A of any Glu atom / of its carboxylate O. The H-bonds are READ from hbond_by_cavity_ions/
+    # # (run main.py --hbond_cavity_pairs first; it stops and prints the command if any are missing).
+    # # -> glu_ion_hbond/<GLU>/ (cached; --force_pkl_generation redoes it); pool with
+    # # aggregate_glu_ion_hbond.py.
+    # from analysis.glu_ion_hbond import run_glu_ion_hbond
+    # run_glu_ion_hbond(
+    #     u=u, results_dir=results_dir, channel_type=args.channel_type,
+    #     glu_residues=glu_residues, channel1=ch1, channel2=ch2,
+    #     start_frame=start_frame, end_frame=end_frame,
+    #     run_number=run_number, force_rerun=args.force_pkl_generation,
     # )
+
+    # SITE-TO-SITE CHAIN: every permeating ion as visits to the GLU / ASN-ASP residues,
+    # state = residue | K+ above | K+ below when it leaves; network, exit by K+ counts
+    # (real and control), crowding checks, Markov tests. Only ions entering after the
+    # protein has equilibrated (fitted Ca RMSD flat) are analysed. Stays >= 10 frames
+    # for G12, 2 for G2. -> site_chain/t3.5_d10/ (G2: t3.5_d2/); pool the runs with
+    # aggregate_site_chain.py. Needs ch1 / ch2 (regions 1 and 2) for the K+ counts.
+    from analysis.site_chain import run_site_chain
+    run_site_chain(
+        u, analyzer.permeation_events, asn_residues, glu_residues,
+        channel1=ch1, channel2=ch2,
+        results_dir=results_dir,
+        run=run_number,
+        channel_type=channel_type,
+        frame_duration=frame_duration,
+        analysis_start_frame=start_frame,
+        force_rerun=args.force_pkl_generation   # recollect the frames (reads the trajectory again)
+    )
 
     # # WATER AT THE SITE-CHAIN STOPS: per frame of every permeation, the waters in the first shell of
     # # the permeating K+ (3.4 A) and the waters within 3.5 A of each Glu/Asp/Asn side-chain oxygen.

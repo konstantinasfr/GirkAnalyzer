@@ -897,6 +897,12 @@ if __name__ == "__main__":
     python3 aggregate_cavity_occupancy.py /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_E141Q --threshold 3.0 \
  --output_dir /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_E141Q/cavity_occupancy --channel G12_E141Q
 
+    python3 aggregate_cavity_occupancy.py /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_D173N_4fs --threshold 3.0 \
+ --output_dir /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_D173N_4fs/cavity_occupancy --channel G12_D173N
+
+    python3 aggregate_cavity_occupancy.py /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_E141Q_4fs --threshold 3.0 \
+ --output_dir /media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina/girk_analyser_results/G12_E141Q_4fs/cavity_occupancy --channel G12_E141Q
+
  
 
 '''
