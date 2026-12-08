@@ -32,9 +32,20 @@ frame duration dt x N and occupancy / hand-over hold = M frames, window 1. E.g. 
 --stride 5 -> 0.375 ns frames, stays >= 2 frames (0.75 ns), comparable with G2 (0.4 ns, d2).
 Output: <base>/aggregated_site_chain/<settings>_stride<N>/ . The per-run CSVs are not changed.
     python3 aggregate_site_chain.py /path/girk_analyser_results/G12 --stride 5
+
+RUN GROUPS  --groups FILE.csv [--group_col category] [--group_name by_ligand]: FILE has one row per
+run (column 'run' or 'Run', e.g. 3 or RUN3) and a group column. After the pooled analysis, every group
+is analysed again on its runs only, with the same outputs, in
+<base>/aggregated_site_chain/<settings>[_strideN]/<group_name>/<group>/ . Runs not in FILE are left
+out of the groups (still in the pooled analysis). E.g. the ML297 ligand categories (E = ligand on
+Glu141, D = on Asp173, ...):
+    python3 aggregate_site_chain.py /path/girk_analyser_results/G12_ML --stride 5 \\
+        --groups /path/girk_analyser_results/G12_ML/ligand_inter_class/ligand_categories.csv
 """
 
 import argparse
+import re
+import sys
 import warnings
 from pathlib import Path
 
@@ -158,7 +169,12 @@ def main():
                    help="keep only every N-th frame (coarser time resolution, see COARSER TIME RESOLUTION)")
     p.add_argument("--stride_min_frames", type=int, default=None,
                    help="with --stride: frames in a row for a stay (default: min_duration / stride, at least 2)")
+    p.add_argument("--groups", default=None,
+                   help="CSV with a run column ('run'/'Run') and a group column: also analyse each group of runs")
+    p.add_argument("--group_col", default="category", help="group column of --groups (default: category)")
+    p.add_argument("--group_name", default="by_ligand", help="output subfolder for --groups (default: by_ligand)")
     args = p.parse_args()
+    groups = read_groups(args.groups, args.group_col) if args.groups else {}
     starts = None
     if args.start_frames:
         t = pd.read_csv(args.start_frames)
@@ -204,7 +220,50 @@ def main():
                             eq_window_ns=args.eq_window_ns, start_frames=starts_used,
                             include_preequil=args.include_preequil, crowded=crowded,
                             occ_frames=occ_frames)   # occupancy / hand-over hold: as long as a stay
+            for grp in sorted(set(groups.values())):
+                runs = {r for r, k in groups.items() if k == grp}
+                sub = {k: (v[v["run"].isin(runs)] if v is not None else None) for k, v in data.items()}
+                if not len(sub["events"]):
+                    print(f"  [groups] {grp}: none of its runs {sorted(runs)} in {system} {tag}")
+                    continue
+                g_out = out / args.group_name / safe_name(grp)
+                g_out.mkdir(parents=True, exist_ok=True)
+                n_runs = sub["events"]["run"].nunique()
+                print(f"\n{system} {tag}: group {grp} ({n_runs} runs: "
+                      f"{sorted(int(r) for r in sub['events']['run'].unique())}) -> {g_out}")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    analyze_all(sub["frames"], sub["stays"], sub["events"], g_out,
+                                f"{system} {grp} ({n_runs} runs)", dt, window,
+                                models=args.models, max_above=args.max_above, max_below=args.max_below,
+                                max_sf=args.max_sf, include_frame0=args.include_frame0, rmsd=sub["rmsd"],
+                                eq_max_slope=args.eq_max_slope,
+                                eq_window_ns=args.eq_window_ns, start_frames=starts_used,
+                                include_preequil=args.include_preequil, crowded=crowded,
+                                occ_frames=occ_frames)
             dt = FRAME_DURATION.get(system.upper(), 0.075)
+
+
+def read_groups(path, col):
+    """{run number: group} from a CSV with a 'run'/'Run' column (3 or RUN3) and the group column."""
+    g = pd.read_csv(path)
+    rc = "run" if "run" in g.columns else "Run"
+    if rc not in g.columns or col not in g.columns:
+        sys.exit(f"--groups {path}: needs columns run/Run and {col} (has {list(g.columns)})")
+    out = {}
+    for r, k in zip(g[rc], g[col]):
+        m = re.search(r"\d+", str(r))
+        if m and pd.notna(k) and str(k).strip():
+            out[int(m.group())] = str(k).strip()
+    print(f"--groups: {len(out)} runs in groups " +
+          ", ".join(f"{k} ({sum(v == k for v in out.values())}: {sorted(r for r, v in out.items() if v == k)})"
+                    for k in sorted(set(out.values()))))
+    return out
+
+
+def safe_name(group):
+    """Folder name of a group (E+D -> E+D; spaces and slashes -> _)."""
+    return re.sub(r"[\s/\\]+", "_", group)
 
 
 if __name__ == "__main__":
