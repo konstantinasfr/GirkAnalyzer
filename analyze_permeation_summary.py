@@ -13,6 +13,13 @@ Usage:
 
     # If your trajectories are not 0.075 ns per frame, say so:
     python analyze_permeation_summary.py /path/to/results/G12_GAT -ns_per_frame 0.1
+
+    # Pooled rate +/- 95% CI (bootstrap over runs) is always written to
+    # permeation_rate_ci.csv. To also get the ratio to another system,
+    # run that system first, then:
+    python analyze_permeation_summary.py /path/to/results/G12 --compare_to /path/to/results/G2
+    # or, if G12 was already analysed, compare without redoing it:
+    python analyze_permeation_summary.py /path/to/results/G12 --compare_only --compare_to /path/to/results/G2
 """
 
 import argparse
@@ -601,11 +608,171 @@ def plot_last_frame_regions(df, output_dir, channel=None):
     print(f"✅ Plot saved: {out}")
 
 # ─────────────────────────────────────────────
+# Confidence intervals of the pooled rate (bootstrap over runs)
+# ─────────────────────────────────────────────
+
+RATE_METRICS = ['Full_Permeations_Total', 'Full_Permeations_Unique', 'HBC_Permeations']
+
+
+def _bootstrap_pooled_rates(counts, times_ns, n_boot, rng):
+    """
+    Resample whole runs with replacement and recompute the POOLED rate
+    (sum of counts / sum of time) for each resample. Returns an array of
+    n_boot rates in permeations per ns.
+
+    Resampling runs, not ions, keeps every resample a pooled "one long
+    trajectory" rate while letting the interval reflect how much the runs
+    differ from each other.
+    """
+    counts = np.asarray(counts, float)
+    times_ns = np.asarray(times_ns, float)
+    idx = rng.integers(0, len(counts), size=(n_boot, len(counts)))
+    tot_t = times_ns[idx].sum(axis=1)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.where(tot_t > 0, counts[idx].sum(axis=1) / tot_t, np.nan)
+
+
+def write_rate_ci_csv(df, output_dir, ns_per_frame, n_boot=20000, conf=95.0, seed=0):
+    """
+    For each permeation metric: pooled rate and its confidence interval
+    from a bootstrap over runs. Written to permeation_rate_ci.csv.
+    Rates are given per 100 ns and per microsecond.
+    """
+    output_dir = Path(output_dir)
+    usable = df[df['Total_Frames'].notna()].copy()
+    if usable.empty:
+        print("  No runs have a frame count — rate CI skipped.")
+        return None
+    times = usable['Total_Frames'].astype(float).to_numpy() * ns_per_frame
+    lo_q, hi_q = (100 - conf) / 2, 100 - (100 - conf) / 2
+    rng = np.random.default_rng(seed)
+
+    rows = []
+    for m in RATE_METRICS:
+        if m not in usable.columns or usable[m].isna().all():
+            continue
+        sub = usable[usable[m].notna()]
+        c = sub[m].astype(float).to_numpy()
+        t = sub['Total_Frames'].astype(float).to_numpy() * ns_per_frame
+        rate = c.sum() / t.sum()
+        boot = _bootstrap_pooled_rates(c, t, n_boot, rng)
+        lo, hi = np.nanpercentile(boot, [lo_q, hi_q])
+        rows.append({
+            'Metric': m, 'Runs': len(sub), 'Count': int(c.sum()),
+            'Total_ns': round(float(t.sum()), 3),
+            'Rate_per_100ns': rate * 100,
+            f'CI{conf:g}_low_per_100ns': lo * 100, f'CI{conf:g}_high_per_100ns': hi * 100,
+            'Rate_per_us': rate * 1000,
+            f'CI{conf:g}_low_per_us': lo * 1000, f'CI{conf:g}_high_per_us': hi * 1000,
+            'Bootstrap_resamples': n_boot, 'Seed': seed,
+        })
+    out = pd.DataFrame(rows)
+    out.to_csv(output_dir / 'permeation_rate_ci.csv', index=False)
+    print("✅ permeation_rate_ci.csv saved")
+
+    print("\n" + "=" * 70)
+    print(f"POOLED RATE WITH {conf:g}% CI (bootstrap over runs, {n_boot} resamples)")
+    print("=" * 70)
+    for _, r in out.iterrows():
+        print(f"{r['Metric']:<26} {r['Count']:>5.0f} in {r['Total_ns']:>9.1f} ns   "
+              f"{r['Rate_per_100ns']:.2f} per 100 ns  "
+              f"({r[f'CI{conf:g}_low_per_100ns']:.2f}-{r[f'CI{conf:g}_high_per_100ns']:.2f})")
+    print("=" * 70)
+    return out
+
+
+def _read_rates_table(path):
+    """
+    Per-run counts and times from a permeation_rates.csv written by this
+    script. `path` may be the csv itself, the output folder holding it, or
+    the system's base folder (then <base>/permeation_summary/ is used).
+    """
+    p = Path(path)
+    if p.is_dir():
+        p = p / 'permeation_rates.csv' if (p / 'permeation_rates.csv').exists() \
+            else p / 'permeation_summary' / 'permeation_rates.csv'
+    if not p.exists():
+        raise FileNotFoundError(f"permeation_rates.csv not found for {path}")
+    t = pd.read_csv(p)
+    return t[~t['Run'].astype(str).str.startswith('POOLED')].copy(), p
+
+
+def write_rate_comparison(this_rates, this_name, others, output_dir,
+                          n_boot=20000, conf=95.0, seed=0):
+    """
+    Ratio of pooled rates, this system / each other system, with a
+    bootstrap CI (runs of both systems resampled independently) and the
+    fraction of resamples where the ratio is <= 1 (a one-sided bootstrap
+    p-value for 'this system is faster').
+
+    A pooled Poisson test (conditional binomial on the two total counts)
+    is also given. It treats every permeation as independent, so it is
+    much smaller than the run-level result when runs differ a lot; quote
+    the bootstrap.
+
+    Written to permeation_rate_comparison.csv.
+    """
+    from math import erfc, sqrt
+    lo_q, hi_q = (100 - conf) / 2, 100 - (100 - conf) / 2
+    rng = np.random.default_rng(seed)
+    rows = []
+    for other in others:
+        o_rates, o_file = _read_rates_table(other)
+        # system name = the folder above the output folder (e.g. .../G2/permeation_summary -> G2)
+        o_name = o_file.parent.parent.name
+        for m in RATE_METRICS:
+            if m not in this_rates.columns or m not in o_rates.columns:
+                continue
+            a = this_rates[this_rates[m].notna()]
+            b = o_rates[o_rates[m].notna()]
+            ca, ta = a[m].astype(float).to_numpy(), a['Time_ns'].astype(float).to_numpy()
+            cb, tb = b[m].astype(float).to_numpy(), b['Time_ns'].astype(float).to_numpy()
+            ra, rb = ca.sum() / ta.sum(), cb.sum() / tb.sum()
+            ba = _bootstrap_pooled_rates(ca, ta, n_boot, rng)
+            bb = _bootstrap_pooled_rates(cb, tb, n_boot, rng)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                ratio = ba / bb
+            ratio = ratio[np.isfinite(ratio)]
+            lo, hi = np.percentile(ratio, [lo_q, hi_q])
+            # pooled Poisson test: given n = na + nb, na ~ Binomial(n, Ta/(Ta+Tb))
+            n = ca.sum() + cb.sum(); p0 = ta.sum() / (ta.sum() + tb.sum())
+            z = (ca.sum() - n * p0) / sqrt(n * p0 * (1 - p0)) if n else 0.0
+            rows.append({
+                'Metric': m, 'System': this_name, 'Compared_to': o_name,
+                'Runs': len(a), 'Runs_other': len(b),
+                'Count': int(ca.sum()), 'Count_other': int(cb.sum()),
+                'Total_ns': round(float(ta.sum()), 3), 'Total_ns_other': round(float(tb.sum()), 3),
+                'Rate_per_100ns': ra * 100, 'Rate_per_100ns_other': rb * 100,
+                'Ratio': ra / rb if rb else np.nan,
+                f'Ratio_CI{conf:g}_low': lo, f'Ratio_CI{conf:g}_high': hi,
+                'Bootstrap_P_ratio_le_1': float(np.mean(ratio <= 1)),
+                'Bootstrap_P_ratio_ge_1': float(np.mean(ratio >= 1)),
+                'Poisson_pooled_p_two_sided': erfc(abs(z) / sqrt(2)),
+                'Bootstrap_resamples': n_boot, 'Seed': seed,
+            })
+    out = pd.DataFrame(rows)
+    out_file = Path(output_dir) / 'permeation_rate_comparison.csv'
+    out.to_csv(out_file, index=False)
+    print(f"✅ permeation_rate_comparison.csv saved")
+
+    print("\n" + "=" * 70)
+    print(f"RATE RATIO  {this_name} / other  ({conf:g}% CI, bootstrap over runs)")
+    print("=" * 70)
+    for _, r in out.iterrows():
+        print(f"vs {r['Compared_to']:<14} {r['Metric']:<24} "
+              f"{r['Rate_per_100ns']:.2f} / {r['Rate_per_100ns_other']:.2f} per 100 ns = "
+              f"{r['Ratio']:.2f}  ({r[f'Ratio_CI{conf:g}_low']:.2f}-{r[f'Ratio_CI{conf:g}_high']:.2f})  "
+              f"P(ratio<=1)={r['Bootstrap_P_ratio_le_1']:.3f}")
+    print("=" * 70)
+    return out
+
+
+# ─────────────────────────────────────────────
 # Summary & output
 # ─────────────────────────────────────────────
 
 def create_summary(df, output_dir, cat_metric='Full_Permeations_Total',
-                   ns_per_frame=0.075, channel=None):
+                   ns_per_frame=0.075, channel=None, n_boot=20000, conf=95.0, seed=0):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -756,6 +923,9 @@ def create_summary(df, output_dir, cat_metric='Full_Permeations_Total',
     except Exception as e:
         print(f"⚠  Could not create Excel file: {e}")
 
+    # ── Pooled rates with bootstrap confidence intervals ──
+    ci_df = write_rate_ci_csv(df, output_dir, ns_per_frame, n_boot=n_boot, conf=conf, seed=seed)
+
     # ── Text report ──
     report_file = output_dir / 'permeation_report.txt'
     with open(report_file, 'w') as f:
@@ -774,6 +944,14 @@ def create_summary(df, output_dir, cat_metric='Full_Permeations_Total',
         f.write(f"  Total time:                    {pooled_ns:,.1f} ns\n")
         f.write(f"  Full permeations per frame:    {pooled_per_frame:.6f}\n")
         f.write(f"  Full permeations per ns:       {pooled_per_ns:.4f}\n")
+        if ci_df is not None and len(ci_df):
+            f.write(f"\nPOOLED RATE WITH {conf:g}% CONFIDENCE INTERVAL "
+                    f"(bootstrap over runs, {n_boot} resamples, seed {seed}):\n")
+            for _, r in ci_df.iterrows():
+                f.write(f"  {r['Metric']:<26} {r['Rate_per_100ns']:.2f} per 100 ns  "
+                        f"({r[f'CI{conf:g}_low_per_100ns']:.2f}-{r[f'CI{conf:g}_high_per_100ns']:.2f})   "
+                        f"= {r['Rate_per_us']:.1f} per us "
+                        f"({r[f'CI{conf:g}_low_per_us']:.1f}-{r[f'CI{conf:g}_high_per_us']:.1f})\n")
         f.write(f"\nPER-RUN DISTRIBUTION (every run weighted equally):\n")
         for m in ['Full_Permeations_Total', 'Full_Permeations_Unique', 'HBC_Permeations']:
             if f'Mean_{m}_Per_Run' in summary_row:
@@ -833,6 +1011,10 @@ def create_summary(df, output_dir, cat_metric='Full_Permeations_Total',
         f.write("- Pooled rates sum counts and frames across runs before dividing, so long\n")
         f.write("  runs carry proportionally more weight. This differs from the mean of\n")
         f.write("  per-run rates whenever the runs are not all the same length.\n")
+        f.write("- Confidence intervals: whole runs are resampled with replacement and the\n")
+        f.write("  pooled rate is recomputed for each resample; the interval is the central\n")
+        f.write(f"  {conf:g}% of those rates (permeation_rate_ci.csv). Ratios between systems\n")
+        f.write("  are written by --compare_to (permeation_rate_comparison.csv).\n")
 
     print(f"✅ permeation_report.txt saved")
 
@@ -893,6 +1075,21 @@ Examples:
     parser.add_argument('-font_scale', type=float, default=1.0,
                         help='Multiplier for all plot font sizes (default 1.0). Use '
                              '1.2-1.5 for figures that will be shrunk onto slides.')
+    parser.add_argument('--compare_to', nargs='+', default=None, metavar='DIR',
+                        help='Other system(s) to compare against, e.g. .../G2 . Each is '
+                             'the system folder (its permeation_summary/ is used), its '
+                             'output folder, or its permeation_rates.csv. Run this script '
+                             'on that system first. Writes permeation_rate_comparison.csv '
+                             '(ratio this/other with bootstrap CI).')
+    parser.add_argument('--compare_only', action='store_true',
+                        help='Skip the per-run analysis and only compare, using the '
+                             'permeation_rates.csv already in this system\'s output folder.')
+    parser.add_argument('--n_boot', type=int, default=20000,
+                        help='Bootstrap resamples of runs for the confidence intervals (default 20000)')
+    parser.add_argument('--conf', type=float, default=95.0,
+                        help='Confidence level in %% (default 95)')
+    parser.add_argument('--seed', type=int, default=0,
+                        help='Random seed for the bootstrap, so the intervals are reproducible (default 0)')
 
     args       = parser.parse_args()
     base_dir   = Path(args.base_dir)
@@ -920,6 +1117,17 @@ Examples:
     print(f"Frame duration:   {args.frame_duration} ns/frame")
     print(f"Channel label:    {args.channel or base_dir.name}")
 
+    channel = args.channel or base_dir.name
+
+    if args.compare_only:
+        if not args.compare_to:
+            print("ERROR: --compare_only needs --compare_to DIR [DIR ...]")
+            return 1
+        this_rates, _ = _read_rates_table(output_dir)
+        write_rate_comparison(this_rates, channel, args.compare_to, output_dir,
+                              n_boot=args.n_boot, conf=args.conf, seed=args.seed)
+        return 0
+
     run_dirs = find_run_dirs(base_dir, args.runs)
     if not run_dirs:
         print("ERROR: No RUN directories found.")
@@ -928,9 +1136,14 @@ Examples:
     rows = [analyze_run(d) for d in run_dirs]
     df   = pd.DataFrame(rows)
 
-    channel = args.channel or base_dir.name
     create_summary(df, output_dir, cat_metric=args.cat_metric,
-                   ns_per_frame=args.frame_duration, channel=channel)
+                   ns_per_frame=args.frame_duration, channel=channel,
+                   n_boot=args.n_boot, conf=args.conf, seed=args.seed)
+
+    if args.compare_to:
+        this_rates, _ = _read_rates_table(output_dir)
+        write_rate_comparison(this_rates, channel, args.compare_to, output_dir,
+                              n_boot=args.n_boot, conf=args.conf, seed=args.seed)
 
     print("\n" + "="*70)
     print("DONE")
@@ -940,6 +1153,9 @@ Examples:
     print("  • permeation_summary.csv")
     print("  • permeation_per_run.csv")
     print("  • permeation_rates.csv")
+    print("  • permeation_rate_ci.csv")
+    if args.compare_to:
+        print("  • permeation_rate_comparison.csv")
     print("  • permeation_report.txt")
     print(f"  • run_categories_{args.cat_metric.lower()}.csv")
     print(f"  • run_categories_{args.cat_metric.lower()}_lists.txt\n")
@@ -967,6 +1183,10 @@ python3 analyze_permeation_summary.py $RESULTS/G12_GAT/    --frame_duration 0.07
 python3 analyze_permeation_summary.py $RESULTS/G2/         --frame_duration 0.4
 python3 analyze_permeation_summary.py $RESULTS/G12_D173N/  --frame_duration 0.075
 python3 analyze_permeation_summary.py $RESULTS/G12_E141Q/  --frame_duration 0.075
+
+# Ratios with 95% CI (run G2 first, then the others against it):
+python3 analyze_permeation_summary.py $RESULTS/G12/ --compare_only --compare_to $RESULTS/G2/
+python3 analyze_permeation_summary.py $RESULTS/G12_GAT/ --compare_only --compare_to $RESULTS/G12/ $RESULTS/G2/
 
 # Even bigger lettering for slides:
 python3 analyze_permeation_summary.py $RESULTS/G12/ -font_scale 1.3
