@@ -2224,7 +2224,7 @@ def main():
 #         end_frame=end_frame,
 #         results_dir=results_dir,
 #         channel_type=channel_type,  # NEW: pass the channel_type
-#         cutoff=3.0
+#         cutoff=3.5   # 3.0 -> writes into results_dir; any other value -> results_dir/proximity_<cutoff>A/
 #     )
     
 #     proximity_analyzer.run_analysis()

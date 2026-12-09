@@ -96,7 +96,7 @@ def autodetect_prmtop(base_dir):
 
 
 class ProximitySummaryAcrossRuns:
-    def __init__(self, base_results_dir, channel_type, output_dir=None, prmtop=None):
+    def __init__(self, base_results_dir, channel_type, output_dir=None, prmtop=None, cutoff=3.0):
         """
         Analyze proximity results across multiple runs.
 
@@ -113,10 +113,23 @@ class ProximitySummaryAcrossRuns:
             If None, the script tries to auto-detect one near
             base_results_dir; if that fails it falls back to the old
             group-based naming and says so loudly.
+        cutoff : float
+            Distance cutoff (A) the per-run analysis was run with. 3.0 reads
+            RUN*/proximity_summary.json; any other value reads
+            RUN*/proximity_<cutoff>A/proximity_summary.json. If output_dir is
+            None, results for a cutoff other than 3.0 go to
+            base_results_dir/proximity_<cutoff>A_summary/.
         """
         self.base_dir = Path(base_results_dir)
         self.channel_type = channel_type
-        self.output_dir = Path(output_dir) if output_dir else self.base_dir
+        self.cutoff = float(cutoff)
+        self.run_subdir = "" if abs(self.cutoff - 3.0) < 1e-9 else f"proximity_{self.cutoff:g}A"
+        if output_dir:
+            self.output_dir = Path(output_dir)
+        elif self.run_subdir:
+            self.output_dir = self.base_dir / f"{self.run_subdir}_summary"
+        else:
+            self.output_dir = self.base_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         # Import converter
@@ -250,7 +263,7 @@ class ProximitySummaryAcrossRuns:
 
     def load_proximity_data(self, run_folder):
         """Load proximity summary from a single run folder."""
-        summary_file = run_folder / "proximity_summary.json"
+        summary_file = run_folder / self.run_subdir / "proximity_summary.json"
 
         if not summary_file.exists():
             print(f"Warning: {summary_file} not found, skipping...")
@@ -258,6 +271,12 @@ class ProximitySummaryAcrossRuns:
 
         with open(summary_file, 'r') as f:
             data = json.load(f)
+
+        file_cutoff = data.get("cutoff_angstroms")
+        if file_cutoff is not None and abs(float(file_cutoff) - self.cutoff) > 1e-9:
+            print(f"Warning: {summary_file} was made with cutoff {file_cutoff} A, "
+                  f"not {self.cutoff:g} A; skipping...")
+            return None
 
         return data
 
@@ -457,7 +476,7 @@ class ProximitySummaryAcrossRuns:
         ax.set_xticklabels(labels, rotation=45, ha='right', fontsize=18)  # Increased
         ax.set_ylabel('Percentage of Frames (%)', fontsize=20)  # Increased
         ax.set_xlabel('Residue', fontsize=20)  # Increased
-        ax.set_title(f'{self.channel_type}: Ion Proximity Summary Across {len(self.run_data)} Runs (\u22643.0 \u00c5)',
+        ax.set_title(f'{self.channel_type}: Ion Proximity Summary Across {len(self.run_data)} Runs (\u2264{self.cutoff:g} \u00c5)',
                     fontsize=22, fontweight='bold')  # Increased
         ax.set_ylim(0, 110)
         ax.grid(True, alpha=0.3, axis='y')
@@ -615,7 +634,7 @@ class ProximitySummaryAcrossRuns:
         ax.set_xticks(x)
         ax.set_xticklabels(categories, fontsize=20)  # Increased
         ax.set_ylabel('Percentage of Frames (%)', fontsize=22)  # Increased
-        ax.set_title(f'{self.channel_type}: Aggregate Proximity Summary (n={len(self.run_data)} runs, \u22643.0 \u00c5)',
+        ax.set_title(f'{self.channel_type}: Aggregate Proximity Summary (n={len(self.run_data)} runs, \u2264{self.cutoff:g} \u00c5)',
                     fontsize=24, fontweight='bold')  # Increased
         ax.set_ylim(0, 120)
         ax.grid(True, alpha=0.3, axis='y')
@@ -673,7 +692,7 @@ class ProximitySummaryAcrossRuns:
         ax.set_xlabel('Residue', fontsize=20)
         ax.set_title(
             f'{self.channel_type}: Ion Proximity Summary - All {pooled["n_runs"]} Runs Pooled '
-            f'({pooled["total_frames_all"]:,} total frames, \u22643.0 \u00c5)',
+            f'({pooled["total_frames_all"]:,} total frames, \u2264{self.cutoff:g} \u00c5)',
             fontsize=20, fontweight='bold'
         )
         ax.set_ylim(0, max(percentages) * 1.25 if percentages else 100)
@@ -726,7 +745,7 @@ class ProximitySummaryAcrossRuns:
         ax.set_ylabel('Percentage of Pooled Frames (%)', fontsize=22)
         ax.set_title(
             f'{self.channel_type}: Aggregate Proximity Summary - All {pooled["n_runs"]} Runs Pooled\n'
-            f'({pooled["total_frames_all"]:,} total frames, \u22643.0 \u00c5)',
+            f'({pooled["total_frames_all"]:,} total frames, \u2264{self.cutoff:g} \u00c5)',
             fontsize=20, fontweight='bold'
         )
         ax.set_ylim(0, 110)
@@ -781,6 +800,7 @@ class ProximitySummaryAcrossRuns:
                      f"{pooled['total_frames_all']:,} TOTAL FRAMES)\n")
             f.write(f"Residue names from: "
                     f"{self.prmtop if self.residue_labels else 'NO TOPOLOGY (group-based fallback)'}\n")
+            f.write(f"Cutoff: any K+ atom within {self.cutoff:g} A of any residue atom\n")
             f.write("=" * 80 + "\n\n")
             f.write("INDIVIDUAL RESIDUES:\n")
             f.write("-" * 80 + "\n")
@@ -923,6 +943,11 @@ def main():
                              "residue names. Strongly recommended, and required for "
                              "mutants. If omitted, the script looks for a single "
                              "*.prmtop near --base_dir.")
+    parser.add_argument("--cutoff", type=float, default=3.0,
+                        help="Cutoff (A) the per-run proximity analysis used. 3.0 reads "
+                             "RUN*/proximity_summary.json; e.g. 3.5 reads "
+                             "RUN*/proximity_3.5A/proximity_summary.json and writes to "
+                             "<base_dir>/proximity_3.5A_summary/ unless --output_dir is given.")
 
     args = parser.parse_args()
 
@@ -930,7 +955,8 @@ def main():
         base_results_dir=args.base_dir,
         channel_type=args.channel_type,
         output_dir=args.output_dir,
-        prmtop=args.prmtop
+        prmtop=args.prmtop,
+        cutoff=args.cutoff
     )
 
     analyzer.run_summary_analysis()
