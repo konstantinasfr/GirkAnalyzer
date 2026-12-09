@@ -305,8 +305,10 @@ def chi2_sf(x, df):
         return float("nan")
 
 
-def boot_share(df, mask_col, rng):
-    """CI of sum(mask)/n, resampling whole runs."""
+def boot_share(df, mask_col, rng=None):
+    """CI of sum(mask)/n, resampling whole runs. A fresh generator (seed SEED) is used for every
+    CI, so each value is the same whatever else is computed, and in whatever order."""
+    rng = np.random.default_rng(SEED)
     g = df.groupby("run")[mask_col].agg(["sum", "size"])
     k, n = g["sum"].values, g["size"].values
     idx = rng.integers(0, len(g), size=(N_BOOT, len(g)))
@@ -314,7 +316,8 @@ def boot_share(df, mask_col, rng):
     return 100 * np.percentile(s, 2.5), 100 * np.percentile(s, 97.5)
 
 
-def boot_time_share(v, mask_col, rng):
+def boot_time_share(v, mask_col, rng=None):
+    rng = np.random.default_rng(SEED)              # fresh generator per CI, as in boot_share
     g = v.assign(t_sel=v.t * v[mask_col]).groupby("run")[["t_sel", "t"]].sum()
     a, b = g.t_sel.values, g.t.values
     idx = rng.integers(0, len(g), size=(N_BOOT, len(g)))
