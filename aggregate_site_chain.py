@@ -45,7 +45,8 @@ Glu141, D = on Asp173, ...):
 MANUSCRIPT NUMBERS  every residue-model folder (residue_a*b*) also gets manuscript_numbers.txt:
 direct crossings, first stop by subunit and residue (with bootstrap CIs and tests) and the share of
 stop time per residue and subunit (see the MANUSCRIPT NUMBERS section of this file). To (re)write only these files
-from the events.csv / visits.csv already there, without rerunning the aggregation:
+from the events.csv / visits.csv already there, without rerunning the aggregation (this also writes
+the departure tables in <model folder>/tables/, see DEPARTURE TABLES below):
     python3 aggregate_site_chain.py /path/girk_analyser_results/G12 /path/girk_analyser_results/G2 --numbers_only
 """
 
@@ -402,11 +403,113 @@ def write_manuscript_numbers(model_dir, frame_ns, title=""):
     return f
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  DEPARTURE TABLES  -> <residue model folder>/tables/
+#  Every residue, every destination; written next to manuscript_numbers.txt.
+#   departures_next_residue.csv            one row per (from residue, next residue): departures,
+#                                          count, % of departures, same / other subunit
+#   departures_next_residue_matrix.csv     the same %, from residue (rows) x next residue (columns)
+#   departures_newcomer_share.csv          per residue: departures, how many had a newcomer
+#   departures_next_residue_by_newcomer.csv  per (from, next): % with a newcomer vs without,
+#                                          two-sided Fisher exact p
+#  departure = end of a stop (visits.csv row); next residue = next_site (Exit = left the cavity).
+#  newcomer = another K+ (permeating or not) that is at the same residue within +-W frames of
+#  the departure frame and was not there the frame before; W = ceil(1 ns / frame) (3 frames at
+#  0.375 and 0.4 ns). Residue occupants: frames_all.csv 'occupants' plus the stops in visits.csv.
+# ─────────────────────────────────────────────────────────────────────────────
+def fisher_two_sided(a, b, c, d):
+    """Two-sided Fisher exact p for [[a, b], [c, d]]."""
+    n, r1, c1 = a + b + c + d, a + b, a + c
+    den = comb(n, c1)
+    def pr(x):
+        return comb(r1, x) * comb(n - r1, c1 - x) / den
+    p0 = pr(a)
+    lo, hi = max(0, c1 - (n - r1)), min(r1, c1)
+    return min(1.0, sum(pr(x) for x in range(lo, hi + 1) if pr(x) <= p0 * (1 + 1e-9)))
+
+
+def _find_frames_all(model_dir):
+    for up in (model_dir.parent, model_dir.parent.parent.parent):
+        f = up / "frames_all.csv"
+        if f.exists():
+            return f
+    return None
+
+
+def _newcomer_flags(v, frames_csv, frame_ns):
+    """True for each visit whose departure has a newcomer at that residue within +-W frames."""
+    import math
+    from collections import defaultdict
+    w = int(math.ceil(1.0 / frame_ns - 1e-9))
+    occ = defaultdict(set)
+    if frames_csv is not None:
+        f = pd.read_csv(frames_csv, usecols=["run", "frame", "occupants"])
+        f = f[f["run"].isin(v["run"].unique())].dropna()
+        for r, fr, o in f.itertuples(index=False):
+            for tok in str(o).split(";"):
+                if ":" in tok:
+                    site, ion = tok.rsplit(":", 1)
+                    occ[(r, site, fr)].add(int(ion))
+    for t in v.itertuples():
+        for fr in range(int(t.start), int(t.end) + 1):
+            occ[(t.run, t.site, fr)].add(int(t.ion_id))
+    flags = []
+    for t in v.itertuples():
+        found = False
+        for fr in range(int(t.end) - w, int(t.end) + w + 1):
+            now, prev = occ.get((t.run, t.site, fr), ()), occ.get((t.run, t.site, fr - 1), ())
+            if any(i != t.ion_id and i not in prev for i in now):
+                found = True
+                break
+        flags.append(found)
+    return flags, w
+
+
+def write_departure_tables(model_dir, frame_ns):
+    d = Path(model_dir)
+    v = pd.read_csv(d / "visits.csv")
+    v = v[v["next_site"].notna()].copy()
+    out = d / "tables"
+    out.mkdir(exist_ok=True)
+    sub = lambda s: s.split(".")[1] if "." in s else ""
+    v["newcomer"], w = _newcomer_flags(v, _find_frames_all(d), frame_ns)
+    sites = sorted(v["site"].unique(), key=lambda s: (sub(s) != "G1", sub(s), s))
+    dests = sites + ["Exit"]
+    rows, nc_rows, by_rows = [], [], []
+    for s in sites:
+        g = v[v["site"] == s]
+        gw, go = g[g["newcomer"]], g[~g["newcomer"]]
+        nc_rows.append({"residue": s, "departures": len(g), "with_newcomer": len(gw),
+                        "pct_with_newcomer": round(100 * len(gw) / len(g), 2), "window_frames": w,
+                        "window_ns": round(w * frame_ns, 3)})
+        for t in (x for x in dests if x != s):          # a stop never continues at the same residue
+            k = int((g["next_site"] == t).sum())
+            rel = "left the cavity" if t == "Exit" else ("same subunit" if sub(t) == sub(s) else "other subunit")
+            rows.append({"from_residue": s, "next_residue": t, "relation": rel, "departures": len(g),
+                         "count": k, "pct_of_departures": round(100 * k / len(g), 2)})
+            kw, ko = int((gw["next_site"] == t).sum()), int((go["next_site"] == t).sum())
+            by_rows.append({"from_residue": s, "next_residue": t, "relation": rel,
+                            "departures_with_newcomer": len(gw), "count_with_newcomer": kw,
+                            "pct_with_newcomer": round(100 * kw / len(gw), 2) if len(gw) else float("nan"),
+                            "departures_without_newcomer": len(go), "count_without_newcomer": ko,
+                            "pct_without_newcomer": round(100 * ko / len(go), 2) if len(go) else float("nan"),
+                            "fisher_p_two_sided": round(fisher_two_sided(kw, len(gw) - kw, ko, len(go) - ko), 4)})
+    long = pd.DataFrame(rows)
+    long.to_csv(out / "departures_next_residue.csv", index=False)
+    long.pivot(index="from_residue", columns="next_residue", values="pct_of_departures") \
+        .reindex(index=sites, columns=dests).to_csv(out / "departures_next_residue_matrix.csv")
+    pd.DataFrame(nc_rows).to_csv(out / "departures_newcomer_share.csv", index=False)
+    pd.DataFrame(by_rows).to_csv(out / "departures_next_residue_by_newcomer.csv", index=False)
+    print(f"  departure tables -> {out}")
+
+
 def numbers_for(folder, frame_ns, title):
     """manuscript_numbers.txt in every residue-model subfolder (residue_a*b*...) of folder."""
     for d in sorted(Path(folder).glob("residue_a*b*")):
         if d.is_dir():
             write_manuscript_numbers(d, frame_ns, f"{title}  {d.name}")
+            if (d / "visits.csv").exists():
+                write_departure_tables(d, frame_ns)
 
 
 def numbers_only(base):
