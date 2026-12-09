@@ -46,7 +46,8 @@ MANUSCRIPT NUMBERS  every residue-model folder (residue_a*b*) also gets manuscri
 direct crossings, first stop by subunit and residue (with bootstrap CIs and tests) and the share of
 stop time per residue and subunit (see the MANUSCRIPT NUMBERS section of this file). To (re)write only these files
 from the events.csv / visits.csv already there, without rerunning the aggregation (this also writes
-the departure tables in <model folder>/tables/, see DEPARTURE TABLES below):
+the departure and last-stop tables in <model folder>/tables/, see DEPARTURE TABLES and LAST-STOP
+TABLES below):
     python3 aggregate_site_chain.py /path/girk_analyser_results/G12 /path/girk_analyser_results/G2 --numbers_only
 """
 
@@ -503,6 +504,70 @@ def write_departure_tables(model_dir, frame_ns):
     print(f"  departure tables -> {out}")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  LAST-STOP TABLES  -> <residue model folder>/tables/
+#   last_residue_before_exit.csv   per residue: ions whose last stop it was, % of ions that stopped,
+#                                  % of all ions, median last stop (ns), median time from leaving it
+#                                  to leaving the cavity (ns)
+#   last_subunit_before_exit.csv   the same per subunit, with 95% bootstrap CI over runs
+#   last_ring_before_exit.csv      the same per ring (GLU = Glu141/Glu152, LOWER = Asp173/Asn184), with CI
+#   last_stop_tests.txt            GIRK1 share vs 1/(subunits) (exact binomial) and equal use (chi-square)
+#  last stop = the visit with the highest visit number of each ion (its next_site is Exit).
+#  Percentages use the ions that stopped at least once; direct crossings are listed separately.
+# ─────────────────────────────────────────────────────────────────────────────
+def write_last_stop_tables(model_dir, frame_ns):
+    d = Path(model_dir)
+    e = pd.read_csv(d / "events.csv")
+    v = pd.read_csv(d / "visits.csv")
+    out = d / "tables"
+    out.mkdir(exist_ok=True)
+    last = v.sort_values("visit").groupby(["run", "event"]).tail(1).copy()
+    last["sub"] = last["site"].str.split(".").str[1]
+    last["last_ns"] = last["residue_frames"] * frame_ns
+    last["to_exit_ns"] = last["moving_after"] * frame_ns
+    n_st, n_all = len(last), len(e)
+    sub_key = lambda x: (x != "G1", x)
+    rows = []
+    for site, g in sorted(last.groupby("site"), key=lambda t: (sub_key(t[0].split(".")[1]), t[0])):
+        rows.append({"residue": site, "ions": len(g), "pct_of_ions_that_stopped": round(100 * len(g) / n_st, 2),
+                     "pct_of_all_ions": round(100 * len(g) / n_all, 2),
+                     "median_last_stop_ns": round(g["last_ns"].median(), 3),
+                     "median_time_to_leave_cavity_ns": round(g["to_exit_ns"].median(), 3)})
+    rows.append({"residue": "no stop (direct crossing)", "ions": n_all - n_st, "pct_of_ions_that_stopped": float("nan"),
+                 "pct_of_all_ions": round(100 * (n_all - n_st) / n_all, 2),
+                 "median_last_stop_ns": float("nan"), "median_time_to_leave_cavity_ns": float("nan")})
+    pd.DataFrame(rows).to_csv(out / "last_residue_before_exit.csv", index=False)
+
+    def grouped(col, keys):
+        rr = []
+        for k in keys:
+            g = last[last[col] == k]
+            last["m"] = last[col] == k
+            lo, hi = boot_share(last, "m")
+            rr.append({col if col != "sub" else "subunit": k, "ions": len(g),
+                       "pct_of_ions_that_stopped": round(100 * len(g) / n_st, 2),
+                       "ci95_low": round(lo, 2), "ci95_high": round(hi, 2),
+                       "pct_of_all_ions": round(100 * len(g) / n_all, 2)})
+        return pd.DataFrame(rr)
+    subs = sorted(last["sub"].unique(), key=sub_key)
+    grouped("sub", subs).to_csv(out / "last_subunit_before_exit.csv", index=False)
+    grouped("ring", sorted(last["ring"].unique())).to_csv(out / "last_ring_before_exit.csv", index=False)
+
+    cnt = last["sub"].value_counts()
+    k_sub = len(cnt)
+    lines = [f"last stop before leaving the cavity: {n_st} ions that stopped, {n_all} permeating ions"]
+    if "G1" in cnt and k_sub > 1:
+        k = int(cnt["G1"])
+        lines.append(f"G1 {k}/{n_st} = {100*k/n_st:.1f}% vs {100/k_sub:.0f}% for equal use: exact one-sided binomial "
+                     f"P(X >= {k} | n={n_st}, p=1/{k_sub}) = {binom_sf(k, n_st, 1/k_sub):.2e}")
+    if k_sub > 1:
+        ex = n_st / k_sub
+        chi = float(((cnt - ex) ** 2 / ex).sum())
+        lines.append(f"equal use of the {k_sub} subunits: chi2 = {chi:.2f}, df = {k_sub-1}, p = {chi2_sf(chi, k_sub-1):.2g}")
+    (out / "last_stop_tests.txt").write_text("\n".join(lines) + "\n")
+    print(f"  last-stop tables -> {out}")
+
+
 def numbers_for(folder, frame_ns, title):
     """manuscript_numbers.txt in every residue-model subfolder (residue_a*b*...) of folder."""
     for d in sorted(Path(folder).glob("residue_a*b*")):
@@ -510,6 +575,7 @@ def numbers_for(folder, frame_ns, title):
             write_manuscript_numbers(d, frame_ns, f"{title}  {d.name}")
             if (d / "visits.csv").exists():
                 write_departure_tables(d, frame_ns)
+                write_last_stop_tables(d, frame_ns)
 
 
 def numbers_only(base):
