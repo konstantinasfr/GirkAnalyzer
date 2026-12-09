@@ -41,14 +41,22 @@ out of the groups (still in the pooled analysis). E.g. the ML297 ligand categori
 Glu141, D = on Asp173, ...):
     python3 aggregate_site_chain.py /path/girk_analyser_results/G12_ML --stride 5 \\
         --groups /path/girk_analyser_results/G12_ML/ligand_inter_class/ligand_categories.csv
+
+MANUSCRIPT NUMBERS  every residue-model folder (residue_a*b*) also gets manuscript_numbers.txt:
+direct crossings, first stop by subunit and residue (with bootstrap CIs and tests) and the share of
+stop time per residue and subunit (see the MANUSCRIPT NUMBERS section of this file). To (re)write only these files
+from the events.csv / visits.csv already there, without rerunning the aggregation:
+    python3 aggregate_site_chain.py /path/girk_analyser_results/G12 /path/girk_analyser_results/G2 --numbers_only
 """
 
 import argparse
 import re
+from math import comb, exp
 import sys
 import warnings
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from aggregate_duration_results import run_sort_key
@@ -173,7 +181,13 @@ def main():
                    help="CSV with a run column ('run'/'Run') and a group column: also analyse each group of runs")
     p.add_argument("--group_col", default="category", help="group column of --groups (default: category)")
     p.add_argument("--group_name", default="by_ligand", help="output subfolder for --groups (default: by_ligand)")
+    p.add_argument("--numbers_only", action="store_true",
+                   help="only (re)write manuscript_numbers.txt from the existing aggregated output")
     args = p.parse_args()
+    if args.numbers_only:
+        for base in args.bases:
+            numbers_only(Path(base))
+        return
     groups = read_groups(args.groups, args.group_col) if args.groups else {}
     starts = None
     if args.start_frames:
@@ -220,6 +234,7 @@ def main():
                             eq_window_ns=args.eq_window_ns, start_frames=starts_used,
                             include_preequil=args.include_preequil, crowded=crowded,
                             occ_frames=occ_frames)   # occupancy / hand-over hold: as long as a stay
+            numbers_for(out, dt, f"{system} {tag}")
             for grp in sorted(set(groups.values())):
                 runs = {r for r, k in groups.items() if k == grp}
                 sub = {k: (v[v["run"].isin(runs)] if v is not None else None) for k, v in data.items()}
@@ -241,7 +256,170 @@ def main():
                                 eq_window_ns=args.eq_window_ns, start_frames=starts_used,
                                 include_preequil=args.include_preequil, crowded=crowded,
                                 occ_frames=occ_frames)
+                numbers_for(g_out, dt, f"{system} {tag} group {grp}")
             dt = FRAME_DURATION.get(system.upper(), 0.075)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  MANUSCRIPT NUMBERS  -> <residue model folder>/manuscript_numbers.txt
+#  Inputs (written by analyze_all): events.csv (one row per permeating ion; n_visits = stops,
+#  0 = direct crossing) and visits.csv (one row per stop; visit = 0 is the ion's first stop;
+#  residue_frames = length of the stop).
+#   1. direct crossings       events.csv, n_visits == 0, divided by all ions
+#   2. first stop by subunit  visits.csv rows with visit == 0; subunit = text after '.' in site
+#                             (D173.G1 -> G1); G1 present -> exact one-sided binomial of the G1
+#                             count against 1/(number of subunits); chi-square against equal use
+#   3. first stop by residue  same rows, by site and by residue type
+#   4. time at residues       residue_frames x frame_ns per site / subunit over total stop time
+#   95% CI: bootstrap over runs (whole runs resampled 20,000 times, seed 0).
+#   First-stop percentages use the ions that stopped (not all ions) as denominator.
+# ─────────────────────────────────────────────────────────────────────────────
+N_BOOT, SEED = 20000, 0
+
+
+def subunit(site):            # "D173.G1" -> "G1", "E152.2a" -> "2a"
+    return site.split(".")[1]
+
+
+def residue(site):            # "D173.G1" -> "D173"
+    return site.split(".")[0]
+
+
+def binom_sf(k, n, p):        # P(X >= k), exact
+    return sum(comb(n, i) * p**i * (1 - p)**(n - i) for i in range(k, n + 1))
+
+
+def chi2_sf(x, df):
+    """P(chi2_df >= x). scipy if available, exact closed forms for df 1-3 otherwise."""
+    try:
+        from scipy.stats import chi2
+        return float(chi2.sf(x, df))
+    except ImportError:
+        from math import erf, erfc, sqrt, pi
+        if df == 1:
+            return erfc(sqrt(x / 2))
+        if df == 2:
+            return exp(-x / 2)
+        if df == 3:
+            return erfc(sqrt(x / 2)) + sqrt(2 * x / pi) * exp(-x / 2)
+        return float("nan")
+
+
+def boot_share(df, mask_col, rng):
+    """CI of sum(mask)/n, resampling whole runs."""
+    g = df.groupby("run")[mask_col].agg(["sum", "size"])
+    k, n = g["sum"].values, g["size"].values
+    idx = rng.integers(0, len(g), size=(N_BOOT, len(g)))
+    s = k[idx].sum(1) / n[idx].sum(1)
+    return 100 * np.percentile(s, 2.5), 100 * np.percentile(s, 97.5)
+
+
+def boot_time_share(v, mask_col, rng):
+    g = v.assign(t_sel=v.t * v[mask_col]).groupby("run")[["t_sel", "t"]].sum()
+    a, b = g.t_sel.values, g.t.values
+    idx = rng.integers(0, len(g), size=(N_BOOT, len(g)))
+    s = a[idx].sum(1) / b[idx].sum(1)
+    return 100 * np.percentile(s, 2.5), 100 * np.percentile(s, 97.5)
+
+
+def numbers_text(model_dir, frame_ns, title=""):
+    """Text of manuscript_numbers.txt for one residue-model folder (events.csv + visits.csv)."""
+    d = Path(model_dir)
+    rng = np.random.default_rng(SEED)
+    e = pd.read_csv(d / "events.csv")
+    v = pd.read_csv(d / "visits.csv")
+    v["t"] = v.residue_frames * frame_ns
+    v["sub"] = v.site.map(subunit)
+    v["res"] = v.site.map(residue)
+    e["direct"] = e.n_visits == 0
+    first = v[v.visit == 0].copy()
+    n_ion, n_first, n_direct = len(e), len(first), int(e["direct"].sum())
+    out = []
+    P = out.append
+    P("=" * 78)
+    P(f"MANUSCRIPT NUMBERS  {title}")
+    P(f"folder: {d}")
+    P(f"frame = {frame_ns:g} ns; stop = nearest residue within the cutoff for the minimum stay")
+    P("CI = 95% bootstrap over runs (20,000 resamples, seed 0)")
+    P("=" * 78)
+    P(f"runs with ions: {e.run.nunique()}   permeating ions: {n_ion}   stops (visits): {len(v)}")
+
+    P("\n1. DIRECT CROSSINGS (no stop at any residue)   [events.csv: n_visits == 0]")
+    lo, hi = boot_share(e, "direct", rng)
+    P(f"  {n_direct}/{n_ion} = {100*n_direct/max(n_ion,1):.1f}%  (CI {lo:.0f}-{hi:.0f}%)")
+    P(f"  ions with >= 1 stop: {n_first}")
+
+    P("\n2. FIRST STOP BY SUBUNIT, % of ions that stopped   [visits.csv: visit == 0]")
+    cnt = first["sub"].value_counts().sort_index()
+    for s, c in cnt.items():
+        first["m"] = first["sub"] == s
+        lo, hi = boot_share(first, "m", rng)
+        P(f"  {s:3s} {c:4d}/{n_first} = {100*c/n_first:5.1f}%   (CI {lo:.0f}-{hi:.0f}%)")
+    k_sub = len(cnt)
+    if "G1" in cnt and k_sub > 1:
+        k = int(cnt["G1"])
+        P(f"  G1 vs {100/k_sub:.0f}% expected for equal use: exact one-sided binomial "
+          f"P(X >= {k} | n={n_first}, p=1/{k_sub}) = {binom_sf(k, n_first, 1/k_sub):.1e}")
+    if k_sub > 1:
+        exp_ = n_first / k_sub
+        chi = float(((cnt - exp_) ** 2 / exp_).sum())
+        P(f"  equal use of the {k_sub} subunits: chi2 = {chi:.2f}, df = {k_sub-1}, p = {chi2_sf(chi, k_sub-1):.2g}")
+
+    P("\n3. FIRST STOP BY RESIDUE, % of ions that stopped   [visits.csv: visit == 0]")
+    for s, c in first.site.value_counts().items():
+        P(f"  {s:9s} {c:4d}/{n_first} = {100*c/n_first:5.1f}%")
+    P("  by residue type:")
+    for r, c in first.res.value_counts().items():
+        P(f"  {r:9s} {c:4d}/{n_first} = {100*c/n_first:5.1f}%")
+
+    P("\n4. TIME AT RESIDUES, share of all stop time   [visits.csv: residue_frames x frame]")
+    tot = v.t.sum()
+    P(f"  total stop time: {tot:.1f} ns  ({tot/max(n_ion,1):.1f} ns per ion)")
+    for s, g in v.groupby("site"):
+        v["m"] = v.site == s
+        lo, hi = boot_time_share(v, "m", rng)
+        P(f"  {s:9s} stops {len(g):4d}  time {g.t.sum():7.1f} ns = {100*g.t.sum()/tot:5.1f}%  "
+          f"(CI {lo:.0f}-{hi:.0f}%)  median stop {g.t.median():.2f} ns")
+    P("  by subunit:")
+    for s, g in v.groupby("sub"):
+        v["m"] = v["sub"] == s
+        lo, hi = boot_time_share(v, "m", rng)
+        P(f"  {s:3s} stops {len(g):4d}  time {g.t.sum():7.1f} ns = {100*g.t.sum()/tot:5.1f}%  (CI {lo:.0f}-{hi:.0f}%)")
+    return "\n".join(out) + "\n"
+
+
+def write_manuscript_numbers(model_dir, frame_ns, title=""):
+    """Write manuscript_numbers.txt in a residue-model folder; returns its path (None if inputs missing)."""
+    d = Path(model_dir)
+    if not ((d / "events.csv").exists() and (d / "visits.csv").exists()):
+        return None
+    f = d / "manuscript_numbers.txt"
+    f.write_text(numbers_text(d, frame_ns, title))
+    print(f"  manuscript numbers -> {f}")
+    return f
+
+
+def numbers_for(folder, frame_ns, title):
+    """manuscript_numbers.txt in every residue-model subfolder (residue_a*b*...) of folder."""
+    for d in sorted(Path(folder).glob("residue_a*b*")):
+        if d.is_dir():
+            write_manuscript_numbers(d, frame_ns, f"{title}  {d.name}")
+
+
+def numbers_only(base):
+    """--numbers_only: manuscript numbers for every aggregated settings folder (and group) of base."""
+    root = base / f"aggregated_{OUT_FOLDER}"
+    if not root.is_dir():
+        print(f"  [SKIP] {root}: not found (run the aggregation first)")
+        return
+    dt0 = FRAME_DURATION.get(base.name.upper(), 0.075)
+    for tag_dir in sorted(d for d in root.iterdir() if d.is_dir()):
+        m = re.search(r"_stride(\d+)$", tag_dir.name)
+        dt = dt0 * (int(m.group(1)) if m else 1)
+        print(f"\n{base.name} {tag_dir.name}: frame {dt:g} ns")
+        numbers_for(tag_dir, dt, f"{base.name} {tag_dir.name}")
+        for grp_dir in sorted({m.parent for m in tag_dir.glob("*/*/residue_a*b*")}):  # <group_name>/<group>/
+            numbers_for(grp_dir, dt, f"{base.name} {tag_dir.name} group {grp_dir.name}")
 
 
 def read_groups(path, col):
