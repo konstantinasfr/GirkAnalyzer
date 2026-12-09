@@ -2,12 +2,26 @@ import numpy as np
 import json
 from tqdm import tqdm
 import matplotlib.pyplot as plt
+from pathlib import Path
+
+
+def proximity_output_dir(results_dir, cutoff):
+    """Folder for proximity results: results_dir for 3.0 A, else results_dir/proximity_<cutoff>A."""
+    results_dir = Path(results_dir)
+    if abs(float(cutoff) - 3.0) < 1e-9:
+        return results_dir
+    return results_dir / f"proximity_{float(cutoff):g}A"
 
 class ResidueProximityAnalysis:
     def __init__(self, universe, ion_selection, glu_residues, asn_residues, 
                  start_frame, end_frame, results_dir, channel_type, cutoff=3.0):
         """
         Analyzes how many frames have ions within cutoff distance of specific residues.
+
+        Output folder: cutoff 3.0 A writes into results_dir (as before);
+        any other cutoff writes into results_dir/proximity_<cutoff>A/
+        (e.g. proximity_3.5A), so results for different cutoffs never
+        overwrite each other.
         """
         self.u = universe
         self.ion_selection = ion_selection
@@ -18,6 +32,8 @@ class ResidueProximityAnalysis:
         self.results_dir = results_dir
         self.channel_type = channel_type
         self.cutoff = cutoff
+        self.out_dir = proximity_output_dir(results_dir, cutoff)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
         
         # Import converter function
         from .converter import convert_to_pdb_numbering
@@ -183,7 +199,7 @@ class ResidueProximityAnalysis:
             "percentage_any_residue": float(len(self.any_residue_close_frames) / total_frames * 100),
         }
         
-        summary_file = self.results_dir / "proximity_summary.json"
+        summary_file = self.out_dir / "proximity_summary.json"
         with open(summary_file, 'w') as f:
             json.dump(summary, f, indent=2)
         print(f"Summary saved to: {summary_file}")
@@ -217,7 +233,7 @@ class ResidueProximityAnalysis:
             "any_residue_close_frames": [int(f) for f in self.any_residue_close_frames],
         }
         
-        details_file = self.results_dir / "proximity_details.json"
+        details_file = self.out_dir / "proximity_details.json"
         with open(details_file, 'w') as f:
             json.dump(details, f, indent=2)
         print(f"Detailed results saved to: {details_file}")
@@ -251,7 +267,7 @@ class ResidueProximityAnalysis:
                     fontsize=14, y=0.995)
         
         plt.tight_layout()
-        plot_file = self.results_dir / "proximity_glu_individual.png"
+        plot_file = self.out_dir / "proximity_glu_individual.png"
         plt.savefig(plot_file, dpi=300, bbox_inches='tight')
         plt.close()
         print(f"GLU individual timeline saved to: {plot_file}")
@@ -284,7 +300,7 @@ class ResidueProximityAnalysis:
                     fontsize=14, y=0.995)
         
         plt.tight_layout()
-        plot_file = self.results_dir / "proximity_asn_individual.png"
+        plot_file = self.out_dir / "proximity_asn_individual.png"
         plt.savefig(plot_file, dpi=300, bbox_inches='tight')
         plt.close()
         print(f"ASN individual timeline saved to: {plot_file}")
@@ -336,7 +352,7 @@ class ResidueProximityAnalysis:
                     fontsize=14, y=0.995)
         
         plt.tight_layout()
-        plot_file = self.results_dir / "proximity_all_residues.png"
+        plot_file = self.out_dir / "proximity_all_residues.png"
         plt.savefig(plot_file, dpi=300, bbox_inches='tight')
         plt.close()
         print(f"Combined timeline saved to: {plot_file}")
@@ -385,7 +401,7 @@ class ResidueProximityAnalysis:
                fontsize=10, va='top', bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
         
         plt.tight_layout()
-        plot_file = self.results_dir / "proximity_aggregate.png"
+        plot_file = self.out_dir / "proximity_aggregate.png"
         plt.savefig(plot_file, dpi=300)
         plt.close()
         print(f"Aggregate comparison saved to: {plot_file}")
@@ -435,7 +451,7 @@ class ResidueProximityAnalysis:
                     ha='center', va='bottom', fontsize=10)
         
         plt.tight_layout()
-        plot_file = self.results_dir / "proximity_bar_individual.png"
+        plot_file = self.out_dir / "proximity_bar_individual.png"
         plt.savefig(plot_file, dpi=300, bbox_inches='tight')
         plt.close()
         print(f"Individual residue bar chart saved to: {plot_file}")
@@ -481,7 +497,7 @@ class ResidueProximityAnalysis:
         ax.legend(handles=legend_elements, loc='upper right', fontsize=10)
         
         plt.tight_layout()
-        plot_file = self.results_dir / "proximity_bar_all_residues.png"
+        plot_file = self.out_dir / "proximity_bar_all_residues.png"
         plt.savefig(plot_file, dpi=300, bbox_inches='tight')
         plt.close()
         print(f"All residues bar chart saved to: {plot_file}")
@@ -519,7 +535,7 @@ class ResidueProximityAnalysis:
         ax.legend(loc='upper right', fontsize=10)
         
         plt.tight_layout()
-        plot_file = self.results_dir / "proximity_bar_aggregate.png"
+        plot_file = self.out_dir / "proximity_bar_aggregate.png"
         plt.savefig(plot_file, dpi=300, bbox_inches='tight')
         plt.close()
         print(f"Aggregate bar chart saved to: {plot_file}")
@@ -563,7 +579,7 @@ class ResidueProximityAnalysis:
         ax.legend(handles=legend_elements, loc='upper right', fontsize=10)
         
         plt.tight_layout()
-        plot_file = self.results_dir / "proximity_bar_percentages.png"
+        plot_file = self.out_dir / "proximity_bar_percentages.png"
         plt.savefig(plot_file, dpi=300, bbox_inches='tight')
         plt.close()
         print(f"Percentage comparison bar chart saved to: {plot_file}")
