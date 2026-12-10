@@ -42,12 +42,11 @@ Glu141, D = on Asp173, ...):
     python3 aggregate_site_chain.py /path/girk_analyser_results/G12_ML --stride 5 \\
         --groups /path/girk_analyser_results/G12_ML/ligand_inter_class/ligand_categories.csv
 
-MANUSCRIPT NUMBERS  every residue-model folder (residue_a*b*) also gets manuscript_numbers.txt:
-direct crossings, first stop by subunit and residue (with bootstrap CIs and tests) and the share of
-stop time per residue and subunit (see the MANUSCRIPT NUMBERS section of this file). To (re)write only these files
-from the events.csv / visits.csv already there, without rerunning the aggregation (this also writes
-the departure and last-stop tables in <model folder>/tables/, see DEPARTURE TABLES and LAST-STOP
-TABLES below):
+TABLES  every residue-model folder (residue_a*b*) also gets a tables/ folder with one CSV per
+quantity, for all residues: direct crossings, first stop by residue / subunit / residue type, stop
+time per residue and subunit (with bootstrap CIs and tests), departures and last stops (see the
+FIRST-STOP AND STOP-TIME, DEPARTURE and LAST-STOP TABLES sections of this file). To (re)write only
+the tables from the events.csv / visits.csv already there, without rerunning the aggregation:
     python3 aggregate_site_chain.py /path/girk_analyser_results/G12 /path/girk_analyser_results/G2 --numbers_only
 """
 
@@ -184,7 +183,7 @@ def main():
     p.add_argument("--group_col", default="category", help="group column of --groups (default: category)")
     p.add_argument("--group_name", default="by_ligand", help="output subfolder for --groups (default: by_ligand)")
     p.add_argument("--numbers_only", action="store_true",
-                   help="only (re)write manuscript_numbers.txt from the existing aggregated output")
+                   help="only (re)write the tables/ of every residue model from the existing aggregated output")
     args = p.parse_args()
     if args.numbers_only:
         for base in args.bases:
@@ -263,16 +262,21 @@ def main():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  MANUSCRIPT NUMBERS  -> <residue model folder>/manuscript_numbers.txt
+#  FIRST-STOP AND STOP-TIME TABLES  -> <residue model folder>/tables/
 #  Inputs (written by analyze_all): events.csv (one row per permeating ion; n_visits = stops,
 #  0 = direct crossing) and visits.csv (one row per stop; visit = 0 is the ion's first stop;
 #  residue_frames = length of the stop).
-#   1. direct crossings       events.csv, n_visits == 0, divided by all ions
-#   2. first stop by subunit  visits.csv rows with visit == 0; subunit = text after '.' in site
-#                             (D173.G1 -> G1); G1 present -> exact one-sided binomial of the G1
-#                             count against 1/(number of subunits); chi-square against equal use
-#   3. first stop by residue  same rows, by site and by residue type
-#   4. time at residues       residue_frames x frame_ns per site / subunit over total stop time
+#   direct_crossings.csv           ions with no stop (n_visits == 0) / all permeating ions, with CI
+#   first_stop_by_residue.csv      per residue: ions whose first stop it was, % of ions that stopped
+#                                  (with CI), % of all ions
+#   first_stop_by_subunit.csv      the same per subunit (subunit = text after '.': D173.G1 -> G1)
+#   first_stop_by_residue_type.csv the same per residue type (D173, E141, E152, N184)
+#   first_stop_tests.txt           G1 share vs 1/(subunits) (exact one-sided binomial), chi-square
+#                                  against equal use of the subunits
+#   stop_time_by_residue.csv       per residue: stops, % of all stops, ions with a stop there, stop time
+#                                  (residue_frames x frame), % of all stop time (with CI), median and
+#                                  mean stop (ns); last row = all residues
+#   stop_time_by_subunit.csv       the same per subunit; last row = all subunits
 #   95% CI: bootstrap over runs (whole runs resampled 20,000 times, seed 0).
 #   First-stop percentages use the ions that stopped (not all ions) as denominator.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -327,86 +331,99 @@ def boot_time_share(v, mask_col, rng=None):
     return 100 * np.percentile(s, 2.5), 100 * np.percentile(s, 97.5)
 
 
-def numbers_text(model_dir, frame_ns, title=""):
-    """Text of manuscript_numbers.txt for one residue-model folder (events.csv + visits.csv)."""
+def _sub_order(x):
+    return (x != "G1", x)
+
+
+def _site_order(site):
+    return (_sub_order(subunit(site)), site)
+
+
+def write_first_stop_tables(model_dir, frame_ns):
+    """FIRST-STOP AND STOP-TIME TABLES (see the section header above) in <model folder>/tables/."""
     d = Path(model_dir)
-    rng = np.random.default_rng(SEED)
+    if not ((d / "events.csv").exists() and (d / "visits.csv").exists()):
+        return None
     e = pd.read_csv(d / "events.csv")
     v = pd.read_csv(d / "visits.csv")
+    out = d / "tables"
+    out.mkdir(exist_ok=True)
     v["t"] = v.residue_frames * frame_ns
     v["sub"] = v.site.map(subunit)
     v["res"] = v.site.map(residue)
     e["direct"] = e.n_visits == 0
     first = v[v.visit == 0].copy()
-    n_ion, n_first, n_direct = len(e), len(first), int(e["direct"].sum())
-    out = []
-    P = out.append
-    P("=" * 78)
-    P(f"MANUSCRIPT NUMBERS  {title}")
-    P(f"folder: {d}")
-    P(f"frame = {frame_ns:g} ns; stop = nearest residue within the cutoff for the minimum stay")
-    P("CI = 95% bootstrap over runs (20,000 resamples, seed 0)")
-    P("=" * 78)
-    P(f"runs with ions: {e.run.nunique()}   permeating ions: {n_ion}   stops (visits): {len(v)}")
+    n_ion, n_st, n_dir = len(e), len(first), int(e["direct"].sum())
+    r2 = lambda x: round(float(x), 2)
 
-    P("\n1. DIRECT CROSSINGS (no stop at any residue)   [events.csv: n_visits == 0]")
-    lo, hi = boot_share(e, "direct", rng)
-    P(f"  {n_direct}/{n_ion} = {100*n_direct/max(n_ion,1):.1f}%  (CI {lo:.0f}-{hi:.0f}%)")
-    P(f"  ions with >= 1 stop: {n_first}")
+    lo, hi = boot_share(e, "direct")
+    pd.DataFrame([{"runs_with_ions": e.run.nunique(), "permeating_ions": n_ion,
+                   "direct_crossings": n_dir, "pct_direct": r2(100 * n_dir / max(n_ion, 1)),
+                   "ci95_low": r2(lo), "ci95_high": r2(hi), "ions_that_stopped": n_st,
+                   "frame_ns": frame_ns}]).to_csv(out / "direct_crossings.csv", index=False)
 
-    P("\n2. FIRST STOP BY SUBUNIT, % of ions that stopped   [visits.csv: visit == 0]")
-    cnt = first["sub"].value_counts().sort_index()
-    for s, c in cnt.items():
-        first["m"] = first["sub"] == s
-        lo, hi = boot_share(first, "m", rng)
-        P(f"  {s:3s} {c:4d}/{n_first} = {100*c/n_first:5.1f}%   (CI {lo:.0f}-{hi:.0f}%)")
+    def first_rows(col, keys, name):
+        rows = []
+        for k in keys:
+            first["m"] = first[col] == k
+            c = int(first["m"].sum())
+            lo, hi = boot_share(first, "m")
+            rows.append({name: k, "ions": c, "pct_of_ions_that_stopped": r2(100 * c / n_st),
+                         "ci95_low": r2(lo), "ci95_high": r2(hi),
+                         "pct_of_all_ions": r2(100 * c / n_ion)})
+        return pd.DataFrame(rows)
+    first_rows("site", sorted(v.site.unique(), key=_site_order), "residue") \
+        .to_csv(out / "first_stop_by_residue.csv", index=False)
+    subs = sorted(v["sub"].unique(), key=_sub_order)
+    first_rows("sub", subs, "subunit").to_csv(out / "first_stop_by_subunit.csv", index=False)
+    first_rows("res", sorted(v.res.unique()), "residue_type") \
+        .to_csv(out / "first_stop_by_residue_type.csv", index=False)
+
+    cnt = first["sub"].value_counts().reindex(subs, fill_value=0)
     k_sub = len(cnt)
+    lines = [f"first stop: {n_st} ions that stopped, {n_ion} permeating ions"]
     if "G1" in cnt and k_sub > 1:
         k = int(cnt["G1"])
-        P(f"  G1 vs {100/k_sub:.0f}% expected for equal use: exact one-sided binomial "
-          f"P(X >= {k} | n={n_first}, p=1/{k_sub}) = {binom_sf(k, n_first, 1/k_sub):.1e}")
+        lines.append(f"G1 {k}/{n_st} = {100*k/n_st:.1f}% vs {100/k_sub:.0f}% for equal use: exact one-sided binomial "
+                     f"P(X >= {k} | n={n_st}, p=1/{k_sub}) = {binom_sf(k, n_st, 1/k_sub):.2e}")
     if k_sub > 1:
-        exp_ = n_first / k_sub
-        chi = float(((cnt - exp_) ** 2 / exp_).sum())
-        P(f"  equal use of the {k_sub} subunits: chi2 = {chi:.2f}, df = {k_sub-1}, p = {chi2_sf(chi, k_sub-1):.2g}")
+        ex = n_st / k_sub
+        chi = float(((cnt - ex) ** 2 / ex).sum())
+        lines.append(f"equal use of the {k_sub} subunits: chi2 = {chi:.2f}, df = {k_sub-1}, p = {chi2_sf(chi, k_sub-1):.2g}")
+    (out / "first_stop_tests.txt").write_text("\n".join(lines) + "\n")
 
-    P("\n3. FIRST STOP BY RESIDUE, % of ions that stopped   [visits.csv: visit == 0]")
-    for s, c in first.site.value_counts().items():
-        P(f"  {s:9s} {c:4d}/{n_first} = {100*c/n_first:5.1f}%")
-    P("  by residue type:")
-    for r, c in first.res.value_counts().items():
-        P(f"  {r:9s} {c:4d}/{n_first} = {100*c/n_first:5.1f}%")
+    tot, n_stops = v.t.sum(), len(v)
 
-    P("\n4. TIME AT RESIDUES, share of all stop time   [visits.csv: residue_frames x frame]")
-    tot = v.t.sum()
-    P(f"  total stop time: {tot:.1f} ns  ({tot/max(n_ion,1):.1f} ns per ion)")
-    for s, g in v.groupby("site"):
-        v["m"] = v.site == s
-        lo, hi = boot_time_share(v, "m", rng)
-        P(f"  {s:9s} stops {len(g):4d}  time {g.t.sum():7.1f} ns = {100*g.t.sum()/tot:5.1f}%  "
-          f"(CI {lo:.0f}-{hi:.0f}%)  median stop {g.t.median():.2f} ns")
-    P("  by subunit:")
-    for s, g in v.groupby("sub"):
-        v["m"] = v["sub"] == s
-        lo, hi = boot_time_share(v, "m", rng)
-        P(f"  {s:3s} stops {len(g):4d}  time {g.t.sum():7.1f} ns = {100*g.t.sum()/tot:5.1f}%  (CI {lo:.0f}-{hi:.0f}%)")
-    return "\n".join(out) + "\n"
-
-
-def write_manuscript_numbers(model_dir, frame_ns, title=""):
-    """Write manuscript_numbers.txt in a residue-model folder; returns its path (None if inputs missing)."""
-    d = Path(model_dir)
-    if not ((d / "events.csv").exists() and (d / "visits.csv").exists()):
-        return None
-    f = d / "manuscript_numbers.txt"
-    f.write_text(numbers_text(d, frame_ns, title))
-    print(f"  manuscript numbers -> {f}")
-    return f
+    def time_rows(col, keys, name, per_stop):
+        rows = []
+        for k in keys:
+            g = v[v[col] == k]
+            v["m"] = v[col] == k
+            lo, hi = boot_time_share(v, "m")
+            r = {name: k, "stops": len(g), "pct_of_all_stops": r2(100 * len(g) / n_stops),
+                 "ions_with_a_stop": int(g[["run", "event"]].drop_duplicates().shape[0]),
+                 "stop_time_ns": r2(g.t.sum()), "pct_of_stop_time": r2(100 * g.t.sum() / tot),
+                 "ci95_low": r2(lo), "ci95_high": r2(hi)}
+            if per_stop:
+                r.update({"median_stop_ns": round(g.t.median(), 3), "mean_stop_ns": round(g.t.mean(), 3)})
+            rows.append(r)
+        return rows
+    res_rows = time_rows("site", sorted(v.site.unique(), key=_site_order), "residue", True)
+    sub_rows = time_rows("sub", subs, "subunit", False)
+    total = {"stops": n_stops, "pct_of_all_stops": 100.0,
+             "ions_with_a_stop": n_st, "stop_time_ns": r2(tot), "pct_of_stop_time": 100.0}
+    pd.DataFrame(res_rows + [dict(residue="all residues", **total,
+                                  median_stop_ns=round(v.t.median(), 3), mean_stop_ns=round(v.t.mean(), 3))]) \
+        .to_csv(out / "stop_time_by_residue.csv", index=False)
+    pd.DataFrame(sub_rows + [dict(subunit="all subunits", **total)]) \
+        .to_csv(out / "stop_time_by_subunit.csv", index=False)
+    print(f"  first-stop and stop-time tables -> {out}")
+    return out
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  DEPARTURE TABLES  -> <residue model folder>/tables/
-#  Every residue, every destination; written next to manuscript_numbers.txt.
+#  Every residue, every destination.
 #   departures_next_residue.csv            one row per (from residue, next residue): departures,
 #                                          count, % of departures, same / other subunit
 #   departures_next_residue_matrix.csv     the same %, from residue (rows) x next residue (columns)
@@ -569,11 +586,11 @@ def write_last_stop_tables(model_dir, frame_ns):
 
 
 def numbers_for(folder, frame_ns, title):
-    """manuscript_numbers.txt in every residue-model subfolder (residue_a*b*...) of folder."""
+    """All tables (tables/) in every residue-model subfolder (residue_a*b*...) of folder."""
     for d in sorted(Path(folder).glob("residue_a*b*")):
         if d.is_dir():
-            write_manuscript_numbers(d, frame_ns, f"{title}  {d.name}")
             if (d / "visits.csv").exists():
+                write_first_stop_tables(d, frame_ns)
                 write_departure_tables(d, frame_ns)
                 write_last_stop_tables(d, frame_ns)
 

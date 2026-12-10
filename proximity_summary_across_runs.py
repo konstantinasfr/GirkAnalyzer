@@ -794,6 +794,18 @@ class ProximitySummaryAcrossRuns:
         df.to_csv(csv_file, index=False)
         print(f"Pooled statistics table saved to: {csv_file}")
 
+        # Rings (any residue of the group), pooled over all frames of all runs
+        ring_rows = []
+        for key, ring, label in [('percentage_any_glu', 'upper ring', f'any {self.glu_group_name}'),
+                                 ('percentage_any_asn', 'lower ring', f'any {self.asn_group_name}'),
+                                 ('percentage_any_residue', 'either ring', 'any residue')]:
+            ring_rows.append({'ring': ring, 'definition': label, 'cutoff_A': self.cutoff,
+                              'runs': pooled['n_runs'], 'frames': pooled['total_frames_all'],
+                              'pct_of_frames_with_K': round(pooled['aggregate'][key], 2)})
+        ring_file = self.output_dir / "proximity_pooled_by_ring.csv"
+        pd.DataFrame(ring_rows).to_csv(ring_file, index=False)
+        print(f"Pooled ring table saved to: {ring_file}")
+
         txt_file = self.output_dir / "proximity_summary_pooled_statistics.txt"
         with open(txt_file, 'w') as f:
             f.write(f"POOLED ION PROXIMITY STATISTICS ({pooled['n_runs']} RUNS, "
