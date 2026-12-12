@@ -522,6 +522,65 @@ def write_departure_tables(model_dir, frame_ns):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+#  EXCHANGE TABLES  -> <residue model folder>/tables/        (from handover/handover_visits.csv)
+#   handover_exchange_by_residue.csv      per residue: arrivals (= stops there), arrivals that found
+#                                         another K+ there (resident), exchanges (the resident left
+#                                         within +-1 ns of the arrival), resident left > 1 ns before /
+#                                         > 1 ns after / still there, median lag (ns)
+#   handover_exchange_destinations.csv    per residue: where the K+ displaced in an exchange went next
+#                                         (residue, SF, out of the cavity, free in cavity)
+#  resident = the K+ seen last at the residue (frames_all occupants) during the arriving ion's trip
+#  there (from its previous stop, or from leaving the SF, to its arrival frame); lag = first frame the
+#  resident is no longer at the residue minus the arrival frame (< 0: it left before the arrival).
+#  Exchange: |lag| <= 1 ns (2 frames at 0.375 / 0.4 ns). Same definitions as handover_summary.csv.
+# ─────────────────────────────────────────────────────────────────────────────
+EXCHANGE_NS = 1.0
+
+
+def write_exchange_tables(model_dir, frame_ns):
+    d = Path(model_dir)
+    f = d / "handover" / "handover_visits.csv"
+    if not f.exists():
+        print(f"  [SKIP] exchange tables: {f} not found")
+        return
+    h = pd.read_csv(f)
+    out = d / "tables"
+    out.mkdir(exist_ok=True)
+    sub = lambda s: s.split(".")[1] if "." in s else ""
+    sites = sorted(h["site"].unique(), key=lambda s: (sub(s) != "G1", sub(s), not s.startswith("E"), s))
+    pct = lambda a, b: round(100 * a / b, 2) if b else float("nan")
+    rows, dest_rows = [], []
+    for s in sites:
+        g = h[h["site"] == s]
+        r = g[g["resident"].notna()]
+        lag = r["leave_lag_ns"]
+        ex = r[lag.abs() <= EXCHANGE_NS]
+        n_before, n_after = int((lag < -EXCHANGE_NS).sum()), int((lag > EXCHANGE_NS).sum())
+        n_still = int(lag.isna().sum())
+        rows.append({"residue": s, "arrivals": len(g),
+                     "arrivals_with_resident": len(r), "pct_arrivals_with_resident": pct(len(r), len(g)),
+                     "exchanges": len(ex), "pct_exchange_of_arrivals_with_resident": pct(len(ex), len(r)),
+                     "pct_exchange_of_all_arrivals": pct(len(ex), len(g)),
+                     "resident_left_before": n_before, "pct_left_before": pct(n_before, len(r)),
+                     "resident_left_after": n_after, "pct_left_after": pct(n_after, len(r)),
+                     "resident_still_there": n_still, "pct_still_there": pct(n_still, len(r)),
+                     "median_lag_ns": round(float(lag.median()), 3) if lag.notna().any() else float("nan"),
+                     "exchange_window_ns": EXCHANGE_NS, "frame_ns": frame_ns})
+        went = ex["resident_went_to"].fillna("").astype(str)
+        went = went.where(went != "", ex["resident_went"].fillna("").astype(str))
+        for t, k in went.value_counts().items():
+            rel = (t if t in ("SF", "out of the cavity", "free in cavity", "still there")
+                   else ("same subunit" if sub(t) == sub(s) else "other subunit"))
+            dest_rows.append({"residue": s, "exchanges": len(ex), "displaced_ion_went_to": t, "relation": rel,
+                              "count": int(k), "pct_of_exchanges": pct(int(k), len(ex))})
+    pd.DataFrame(rows).to_csv(out / "handover_exchange_by_residue.csv", index=False)
+    pd.DataFrame(dest_rows, columns=["residue", "exchanges", "displaced_ion_went_to", "relation", "count",
+                                     "pct_of_exchanges"]).to_csv(out / "handover_exchange_destinations.csv",
+                                                                 index=False)
+    print(f"  exchange tables -> {out}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 #  LAST-STOP TABLES  -> <residue model folder>/tables/
 #   last_residue_before_exit.csv   per residue: ions whose last stop it was, % of ions that stopped,
 #                                  % of all ions, median last stop (ns), median time from leaving it
@@ -592,6 +651,7 @@ def numbers_for(folder, frame_ns, title):
             if (d / "visits.csv").exists():
                 write_first_stop_tables(d, frame_ns)
                 write_departure_tables(d, frame_ns)
+                write_exchange_tables(d, frame_ns)
                 write_last_stop_tables(d, frame_ns)
 
 
