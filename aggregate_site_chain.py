@@ -568,7 +568,8 @@ def write_exchange_tables(model_dir, frame_ns):
                      "exchange_window_ns": EXCHANGE_NS, "frame_ns": frame_ns})
         went = ex["resident_went_to"].fillna("").astype(str)
         went = went.where(went != "", ex["resident_went"].fillna("").astype(str))
-        for t, k in went.value_counts().items():
+        vc = went.value_counts()
+        for t, k in sorted(vc.items(), key=lambda x: (-x[1], x[0])):      # ties by name: same order anywhere
             rel = (t if t in ("SF", "out of the cavity", "free in cavity", "still there")
                    else ("same subunit" if sub(t) == sub(s) else "other subunit"))
             dest_rows.append({"residue": s, "exchanges": len(ex), "displaced_ion_went_to": t, "relation": rel,
