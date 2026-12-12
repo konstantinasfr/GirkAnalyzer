@@ -427,6 +427,9 @@ def write_first_stop_tables(model_dir, frame_ns):
 #   departures_next_residue.csv            one row per (from residue, next residue): departures,
 #                                          count, % of departures, same / other subunit
 #   departures_next_residue_matrix.csv     the same %, from residue (rows) x next residue (columns)
+#   departures_by_destination_type.csv     per residue: % of departures to the other residue of the
+#                                          same subunit, to the Glu ring of another subunit, to the
+#                                          lower ring (Asp173/Asn184) of another subunit, and out
 #   departures_newcomer_share.csv          per residue: departures, how many had a newcomer
 #   departures_next_residue_by_newcomer.csv  per (from, next): % with a newcomer vs without,
 #                                          two-sided Fisher exact p
@@ -514,6 +517,22 @@ def write_departure_tables(model_dir, frame_ns):
                             "fisher_p_two_sided": round(fisher_two_sided(kw, len(gw) - kw, ko, len(go) - ko), 4)})
     long = pd.DataFrame(rows)
     long.to_csv(out / "departures_next_residue.csv", index=False)
+    glu = lambda x: x[:1] in ("E", "Q")                     # Glu141 / Glu152 (Q: E->Q mutant)
+    kind = lambda r: ("left the cavity" if r.next_residue == "Exit" else "same subunit" if r.relation == "same subunit"
+                      else "Glu ring, other subunit" if glu(r.next_residue) else "lower ring, other subunit")
+    long["destination_type"] = [kind(r) for r in long.itertuples()]
+    types = ["same subunit", "Glu ring, other subunit", "lower ring, other subunit", "left the cavity"]
+    dt_rows = []
+    for s in sites:
+        g = long[long["from_residue"] == s]
+        n = int(g["departures"].iloc[0])
+        row = {"from_residue": s, "departures": n}
+        for t in types:
+            k = int(g.loc[g["destination_type"] == t, "count"].sum())
+            row[f"count_{t}"], row[f"pct_{t}"] = k, round(100 * k / n, 2)
+        dt_rows.append(row)
+    pd.DataFrame(dt_rows).rename(columns=lambda c: c.replace(", ", "_").replace(" ", "_")) \
+        .to_csv(out / "departures_by_destination_type.csv", index=False)
     long.pivot(index="from_residue", columns="next_residue", values="pct_of_departures") \
         .reindex(index=sites, columns=dests).to_csv(out / "departures_next_residue_matrix.csv")
     pd.DataFrame(nc_rows).to_csv(out / "departures_newcomer_share.csv", index=False)
