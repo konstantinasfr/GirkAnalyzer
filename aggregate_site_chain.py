@@ -235,7 +235,7 @@ def main():
                             eq_window_ns=args.eq_window_ns, start_frames=starts_used,
                             include_preequil=args.include_preequil, crowded=crowded,
                             occ_frames=occ_frames)   # occupancy / hand-over hold: as long as a stay
-            numbers_for(out, dt, f"{system} {tag}")
+            numbers_for(out, dt, f"{system} {tag}", hold=occ_frames)
             for grp in sorted(set(groups.values())):
                 runs = {r for r, k in groups.items() if k == grp}
                 sub = {k: (v[v["run"].isin(runs)] if v is not None else None) for k, v in data.items()}
@@ -257,7 +257,7 @@ def main():
                                 eq_window_ns=args.eq_window_ns, start_frames=starts_used,
                                 include_preequil=args.include_preequil, crowded=crowded,
                                 occ_frames=occ_frames)
-                numbers_for(g_out, dt, f"{system} {tag} group {grp}")
+                numbers_for(g_out, dt, f"{system} {tag} group {grp}", hold=occ_frames)
             dt = FRAME_DURATION.get(system.upper(), 0.075)
 
 
@@ -541,30 +541,57 @@ def write_departure_tables(model_dir, frame_ns):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  EXCHANGE TABLES  -> <residue model folder>/tables/        (from handover/handover_visits.csv)
-#   handover_exchange_by_residue.csv      per residue: arrivals (= stops there), arrivals that found
-#                                         another K+ there (resident), exchanges (the resident left
-#                                         within +-1 ns of the arrival), resident left > 1 ns before /
-#                                         > 1 ns after / still there, median lag (ns)
+#  EXCHANGE TABLES  -> <residue model folder>/tables/
+#   handover_exchange_arrivals.csv        one row per arrival (= stop) of a permeating ion: the resident
+#                                         K+ found there (if any), lag (ns), where the resident went
+#   handover_exchange_by_residue.csv      per residue: arrivals, arrivals that found another K+ there
+#                                         (resident), exchanges (the resident left within +-1 ns of the
+#                                         arrival), resident left > 1 ns before / > 1 ns after / still
+#                                         there, median lag (ns)
 #   handover_exchange_destinations.csv    per residue: where the K+ displaced in an exchange went next
 #                                         (residue, SF, out of the cavity, free in cavity)
-#  resident = the K+ seen last at the residue (frames_all occupants) during the arriving ion's trip
-#  there (from its previous stop, or from leaving the SF, to its arrival frame); lag = first frame the
-#  resident is no longer at the residue minus the arrival frame (< 0: it left before the arrival).
-#  Exchange: |lag| <= 1 ns (2 frames at 0.375 / 0.4 ns). Same definitions as handover_summary.csv.
+#  Same rule as the stops (analysis.site_chain.handover_table_stays, hold = the stay length in frames,
+#  2 at 0.375 / 0.4 ns): resident = another K+ (permeating or not, frames_all occupants) at the residue
+#  in >= hold frames of the arriving ion's trip there (from its previous stop, or from leaving the SF,
+#  to its arrival; all trip frames if the trip is shorter), the one seen there last if several; it
+#  leaves at the first of >= hold frames in a row away from the residue (a 1-frame wobble is not a
+#  departure); lag = leave frame - arrival frame (< 0: it left before the arrival); where it went = the
+#  first place it then stays >= hold frames (residue, SF, out of the cavity). Exchange: |lag| <= 1 ns.
 # ─────────────────────────────────────────────────────────────────────────────
 EXCHANGE_NS = 1.0
 
 
-def write_exchange_tables(model_dir, frame_ns):
+def stay_frames(folder):
+    """Stay length (frames) of an aggregated settings folder: t<c>_d<N> -> N; t<c>_d<N>_stride<S> ->
+    max(2, round(N / S)) (the aggregator's default for --stride)."""
+    for part in reversed(Path(folder).parts):
+        m = re.search(r"_d(\d+)(?:_stride(\d+))?$", part)
+        if m:
+            n = int(m.group(1))
+            return max(2, int(round(n / int(m.group(2))))) if m.group(2) else n
+    return 2
+
+
+def write_exchange_tables(model_dir, frame_ns, hold=None):
+    from analysis.site_chain import handover_table_stays
     d = Path(model_dir)
-    f = d / "handover" / "handover_visits.csv"
-    if not f.exists():
-        print(f"  [SKIP] exchange tables: {f} not found")
+    hold = stay_frames(d) if hold is None else int(hold)
+    fa = _find_frames_all(d)
+    if fa is None or not (d / "events.csv").exists():
+        print(f"  [SKIP] exchange tables: frames_all.csv / events.csv not found for {d}")
         return
-    h = pd.read_csv(f)
+    v, e = pd.read_csv(d / "visits.csv"), pd.read_csv(d / "events.csv")
+    frames = pd.read_csv(fa, keep_default_na=False)
+    frames = frames[frames["run"].isin(e["run"].unique())]
+    h = handover_table_stays(e, frames, v, 5, frame_ns, hold=hold)
+    if not len(h):
+        print(f"  [SKIP] exchange tables: no occupant identities in {fa}")
+        return
     out = d / "tables"
     out.mkdir(exist_ok=True)
+    h[["run", "event", "visit", "site", "resident", "resident_frames", "leave_lag_ns", "resident_went",
+       "resident_went_to"]].assign(stay_frames=hold, frame_ns=frame_ns) \
+        .to_csv(out / "handover_exchange_arrivals.csv", index=False)
     sub = lambda s: s.split(".")[1] if "." in s else ""
     sites = sorted(h["site"].unique(), key=lambda s: (sub(s) != "G1", sub(s), not s.startswith("E"), s))
     pct = lambda a, b: round(100 * a / b, 2) if b else float("nan")
@@ -584,7 +611,7 @@ def write_exchange_tables(model_dir, frame_ns):
                      "resident_left_after": n_after, "pct_left_after": pct(n_after, len(r)),
                      "resident_still_there": n_still, "pct_still_there": pct(n_still, len(r)),
                      "median_lag_ns": round(float(lag.median()), 3) if lag.notna().any() else float("nan"),
-                     "exchange_window_ns": EXCHANGE_NS, "frame_ns": frame_ns})
+                     "exchange_window_ns": EXCHANGE_NS, "stay_frames": hold, "frame_ns": frame_ns})
         went = ex["resident_went_to"].fillna("").astype(str)
         went = went.where(went != "", ex["resident_went"].fillna("").astype(str))
         vc = went.value_counts()
@@ -664,14 +691,14 @@ def write_last_stop_tables(model_dir, frame_ns):
     print(f"  last-stop tables -> {out}")
 
 
-def numbers_for(folder, frame_ns, title):
+def numbers_for(folder, frame_ns, title, hold=None):
     """All tables (tables/) in every residue-model subfolder (residue_a*b*...) of folder."""
     for d in sorted(Path(folder).glob("residue_a*b*")):
         if d.is_dir():
             if (d / "visits.csv").exists():
                 write_first_stop_tables(d, frame_ns)
                 write_departure_tables(d, frame_ns)
-                write_exchange_tables(d, frame_ns)
+                write_exchange_tables(d, frame_ns, hold)
                 write_last_stop_tables(d, frame_ns)
 
 
