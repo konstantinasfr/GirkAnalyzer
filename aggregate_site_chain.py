@@ -50,7 +50,8 @@ the tables from the events.csv / visits.csv already there, without rerunning the
     python3 aggregate_site_chain.py /path/girk_analyser_results/G12 /path/girk_analyser_results/G2 --numbers_only
 
 POOLED EXCHANGE COMPARISON  (after the tables are written) GIRK1 Glu141+Asp173 vs Glu152 of both
-channels, and Glu152 of one channel vs the other, with two-sided Fisher exact tests:
+channels, and Glu152 of one channel vs the other, with two-sided Fisher exact tests; also the direct
+exit (no stop in the cavity) of the two channels compared at equal cavity load:
     python3 aggregate_site_chain.py --compare_exchange \
         /path/G12/aggregated_site_chain/t3.5_d10_stride5/residue_a5b3 /path/G2/aggregated_site_chain/t3.5_d2/residue_a5b3
 """
@@ -195,6 +196,7 @@ def main():
     args = p.parse_args()
     if args.compare_exchange:
         compare_exchange(*args.compare_exchange, args.compare_out)
+        compare_direct_exit(*args.compare_exchange)
         if not args.bases:
             return
     if not args.bases:
@@ -801,6 +803,117 @@ def write_last_stop_tables(model_dir, frame_ns):
     print(f"  last-stop tables -> {out}")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  DIRECT EXIT BY CAVITY LOAD  -> <residue model folder>/tables/
+#   direct_exit_by_cavity_load.csv   per number of other K+ in the cavity when the ion left the SF
+#                                    (events.csv sf_count: other K+ in the cavity above + below the ion,
+#                                    SF ions not counted; top bin 5+): permeating ions, direct exits
+#                                    (no stop in the cavity, n_visits == 0), % with Wilson 95% CI, median
+#                                    time from leaving the SF to leaving the cavity of the direct exits and
+#                                    of the ions that stopped (ns)
+#   direct_exit_trend_test.txt       Cochran-Armitage test for a trend of direct exit with the load
+#   direct_exit_by_cavity_load_comparison_<A>_vs_<B>.csv  (--compare_exchange A B) channel A vs B at
+#                                    every load present in both, and overall: two-sided Fisher exact test
+# ─────────────────────────────────────────────────────────────────────────────
+def wilson_ci(k, n, z=1.959964):
+    if not n:
+        return float("nan"), float("nan")
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return 100 * (c - h), 100 * (c + h)
+
+
+def load_label(k, top=5):
+    return f"{k}" if k < top else f"{top}+"
+
+
+def direct_exit_counts(e, top=5):
+    """{load label: (ions, direct exits, rows)} from events.csv, loads in order."""
+    e = e.assign(load=e["sf_count"].clip(upper=top).astype(int), direct=e["n_visits"] == 0)
+    return {load_label(k, top): g for k, g in sorted(e.groupby("load"), key=lambda t: t[0])}
+
+
+def cochran_armitage(x, k, n):
+    """Two-sided Cochran-Armitage trend test (scores x, k successes of n per group): (z, p)."""
+    x, k, n = map(np.asarray, (x, k, n))
+    N, K = n.sum(), k.sum()
+    pbar = K / N
+    t = (x * (k - n * pbar)).sum()
+    var = pbar * (1 - pbar) * ((n * x * x).sum() - (n * x).sum() ** 2 / N)
+    if var <= 0:
+        return float("nan"), float("nan")
+    z = t / np.sqrt(var)
+    return float(z), chi2_sf(z * z, 1)
+
+
+def write_direct_exit_tables(model_dir, frame_ns):
+    d = Path(model_dir)
+    e = pd.read_csv(d / "events.csv")
+    if "sf_count" not in e.columns or "n_visits" not in e.columns:
+        print(f"  [SKIP] direct-exit tables: sf_count / n_visits not in {d / 'events.csv'}")
+        return
+    out = d / "tables"
+    out.mkdir(exist_ok=True)
+    groups = direct_exit_counts(e)
+    rows = []
+    for lab, g in groups.items():
+        n, k = len(g), int(g["direct"].sum())
+        lo, hi = wilson_ci(k, n)
+        t = (g["end_2"] - g["end_1"]) * frame_ns
+        rows.append({"other_K_in_cavity": lab, "ions": n, "pct_of_ions": round(100 * n / len(e), 2),
+                     "direct_exits": k, "pct_direct": round(100 * k / n, 2),
+                     "ci95_low": round(lo, 2), "ci95_high": round(hi, 2),
+                     "median_time_to_leave_cavity_direct_ns": round(float(t[g["direct"]].median()), 3) if k else float("nan"),
+                     "median_time_to_leave_cavity_stopped_ns": round(float(t[~g["direct"]].median()), 3) if k < n else float("nan"),
+                     "frame_ns": frame_ns})
+    n_all, k_all = len(e), int((e["n_visits"] == 0).sum())
+    lo, hi = wilson_ci(k_all, n_all)
+    t = (e["end_2"] - e["end_1"]) * frame_ns
+    dmask = e["n_visits"] == 0
+    rows.append({"other_K_in_cavity": "all", "ions": n_all, "pct_of_ions": 100.0, "direct_exits": k_all,
+                 "pct_direct": round(100 * k_all / n_all, 2), "ci95_low": round(lo, 2), "ci95_high": round(hi, 2),
+                 "median_time_to_leave_cavity_direct_ns": round(float(t[dmask].median()), 3),
+                 "median_time_to_leave_cavity_stopped_ns": round(float(t[~dmask].median()), 3), "frame_ns": frame_ns})
+    pd.DataFrame(rows).to_csv(out / "direct_exit_by_cavity_load.csv", index=False)
+    x = [int(l.rstrip("+")) for l in groups]
+    kk = [int(g["direct"].sum()) for g in groups.values()]
+    nn = [len(g) for g in groups.values()]
+    z, pt = cochran_armitage(x, kk, nn)
+    (out / "direct_exit_trend_test.txt").write_text(
+        f"direct exit (no stop in the cavity) vs other K+ in the cavity when the ion left the SF: "
+        f"{n_all} permeating ions, {k_all} direct exits\n"
+        + "".join(f"  {l} other K+: {k}/{n}\n" for l, k, n in zip(groups, kk, nn))
+        + f"Cochran-Armitage trend test (scores = number of other K+, top bin 5): z = {z:.2f}, "
+          f"two-sided p = {pt:.2g}\n")
+    print(f"  direct-exit tables -> {out}")
+
+
+def compare_direct_exit(dir_a, dir_b, out_file=None):
+    """Direct exit of channel A vs B at every load present in both, and overall (Fisher exact)."""
+    A, B = Path(dir_a), Path(dir_b)
+    na, nb = channel_name(A), channel_name(B)
+    ga = direct_exit_counts(pd.read_csv(A / "events.csv"))
+    gb = direct_exit_counts(pd.read_csv(B / "events.csv"))
+    ea, eb = pd.read_csv(A / "events.csv"), pd.read_csv(B / "events.csv")
+    pairs = [(l, ga[l], gb[l]) for l in ga if l in gb]
+    pairs.append(("all", ea.assign(direct=ea["n_visits"] == 0), eb.assign(direct=eb["n_visits"] == 0)))
+    rows = []
+    for lab, g1, g2 in pairs:
+        a, n1, c, n2 = int(g1["direct"].sum()), len(g1), int(g2["direct"].sum()), len(g2)
+        b, dd = n1 - a, n2 - c
+        odds = (a * dd / (b * c)) if b * c else float("inf")
+        rows.append({"other_K_in_cavity": lab, f"direct_{na}": a, f"ions_{na}": n1,
+                     f"pct_direct_{na}": round(100 * a / n1, 2) if n1 else float("nan"),
+                     f"direct_{nb}": c, f"ions_{nb}": n2, f"pct_direct_{nb}": round(100 * c / n2, 2) if n2 else float("nan"),
+                     "odds_ratio": round(odds, 3), "fisher_p_two_sided": float(f"{fisher_two_sided(a, b, c, dd):.3g}")})
+    out = Path(out_file) if out_file else A / "tables" / f"direct_exit_by_cavity_load_comparison_{na}_vs_{nb}.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(out, index=False)
+    print(f"  direct-exit comparison -> {out}")
+
+
 def numbers_for(folder, frame_ns, title, hold=None):
     """All tables (tables/) in every residue-model subfolder (residue_a*b*...) of folder."""
     for d in sorted(Path(folder).glob("residue_a*b*")):
@@ -810,6 +923,7 @@ def numbers_for(folder, frame_ns, title, hold=None):
                 write_departure_tables(d, frame_ns)
                 write_exchange_tables(d, frame_ns, hold)
                 write_last_stop_tables(d, frame_ns)
+                write_direct_exit_tables(d, frame_ns)
 
 
 def numbers_only(base):
