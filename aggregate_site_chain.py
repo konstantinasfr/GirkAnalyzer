@@ -48,6 +48,11 @@ time per residue and subunit (with bootstrap CIs and tests), departures and last
 FIRST-STOP AND STOP-TIME, DEPARTURE and LAST-STOP TABLES sections of this file). To (re)write only
 the tables from the events.csv / visits.csv already there, without rerunning the aggregation:
     python3 aggregate_site_chain.py /path/girk_analyser_results/G12 /path/girk_analyser_results/G2 --numbers_only
+
+POOLED EXCHANGE COMPARISON  (after the tables are written) GIRK1 Glu141+Asp173 vs Glu152 of both
+channels, and Glu152 of one channel vs the other, with two-sided Fisher exact tests:
+    python3 aggregate_site_chain.py --compare_exchange \
+        /path/G12/aggregated_site_chain/t3.5_d10_stride5/residue_a5b3 /path/G2/aggregated_site_chain/t3.5_d2/residue_a5b3
 """
 
 import argparse
@@ -171,7 +176,7 @@ def load(base, settings):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("bases", nargs="+", help="system folders holding RUN*/")
+    p.add_argument("bases", nargs="*", help="system folders holding RUN*/")
     add_analysis_args(p)
     p.add_argument("--start_frames", help="CSV with columns run,start_frame: equilibration start of those runs")
     p.add_argument("--stride", type=int, default=1,
@@ -184,7 +189,16 @@ def main():
     p.add_argument("--group_name", default="by_ligand", help="output subfolder for --groups (default: by_ligand)")
     p.add_argument("--numbers_only", action="store_true",
                    help="only (re)write the tables/ of every residue model from the existing aggregated output")
+    p.add_argument("--compare_exchange", nargs=2, metavar=("MODEL_DIR_A", "MODEL_DIR_B"),
+                   help="compare the pooled exchange of two residue-model folders (tables/ already written)")
+    p.add_argument("--compare_out", default=None, help="output CSV of --compare_exchange")
     args = p.parse_args()
+    if args.compare_exchange:
+        compare_exchange(*args.compare_exchange, args.compare_out)
+        if not args.bases:
+            return
+    if not args.bases:
+        p.error("give at least one system folder (or --compare_exchange)")
     if args.numbers_only:
         for base in args.bases:
             numbers_only(Path(base))
@@ -624,7 +638,103 @@ def write_exchange_tables(model_dir, frame_ns, hold=None):
     pd.DataFrame(dest_rows, columns=["residue", "exchanges", "displaced_ion_went_to", "relation", "count",
                                      "pct_of_exchanges"]).to_csv(out / "handover_exchange_destinations.csv",
                                                                  index=False)
+    write_exchange_pooled(h, out, hold, frame_ns)
     print(f"  exchange tables -> {out}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  POOLED EXCHANGE  (same rule and counts as handover_exchange_by_residue.csv, summed over residues)
+#   handover_exchange_pooled.csv                per channel: the GIRK1 residues together
+#                                               ("GIRK1 Glu141+Asp173") and each residue of the other
+#                                               subunits together over subunits ("Glu152", "Asn184")
+#   handover_exchange_pooled_comparison_<A>_vs_<B>.csv   (--compare_exchange A B) pooled groups of two
+#                                               channels compared, with a two-sided Fisher exact test per
+#                                               quantity (exchange / left before / left after, % of
+#                                               arrivals with a resident; resident present, % of arrivals)
+# ─────────────────────────────────────────────────────────────────────────────
+RES_NAME = {"E": "Glu", "D": "Asp", "N": "Asn", "Q": "Gln"}
+
+
+def exchange_group(site):
+    """'E141.G1' / 'D173.G1' -> 'GIRK1 Glu141+Asp173' (every GIRK1 residue together: the relay);
+    'E152.2a' -> 'Glu152' (one residue over all subunits)."""
+    res, _, sub = site.partition(".")
+    if sub == "G1":
+        return "GIRK1 Glu141+Asp173"
+    return RES_NAME.get(res[:1], res[:1]) + res[1:]
+
+
+def exchange_counts(g):
+    """Counts of the exchange table for the arrivals in g (rows of handover_exchange_arrivals.csv)."""
+    r = g[g["resident"].notna()]
+    lag = r["leave_lag_ns"]
+    return {"arrivals": len(g), "arrivals_with_resident": len(r),
+            "exchanges": int((lag.abs() <= EXCHANGE_NS).sum()),
+            "resident_left_before": int((lag < -EXCHANGE_NS).sum()),
+            "resident_left_after": int((lag > EXCHANGE_NS).sum()),
+            "resident_still_there": int(lag.isna().sum()),
+            "median_lag_ns": round(float(lag.median()), 3) if lag.notna().any() else float("nan")}
+
+
+def write_exchange_pooled(h, out, hold, frame_ns):
+    pct = lambda a, b: round(100 * a / b, 2) if b else float("nan")
+    h = h.assign(group=h["site"].map(exchange_group))
+    order = lambda x: (not x.startswith("GIRK1"), x)
+    rows = []
+    for grp in sorted(h["group"].unique(), key=order):
+        g = h[h["group"] == grp]
+        c = exchange_counts(g)
+        n = c["arrivals_with_resident"]
+        rows.append({"group": grp, "residues": ";".join(sorted(g["site"].unique())), **c,
+                     "pct_arrivals_with_resident": pct(n, c["arrivals"]),
+                     "pct_exchange_of_arrivals_with_resident": pct(c["exchanges"], n),
+                     "pct_left_before": pct(c["resident_left_before"], n),
+                     "pct_left_after": pct(c["resident_left_after"], n),
+                     "pct_still_there": pct(c["resident_still_there"], n),
+                     "exchange_window_ns": EXCHANGE_NS, "stay_frames": hold, "frame_ns": frame_ns})
+    pd.DataFrame(rows).to_csv(out / "handover_exchange_pooled.csv", index=False)
+
+
+def channel_name(model_dir):
+    """System folder name of a residue-model folder (<base>/aggregated_.../<settings>/residue_...)."""
+    for q in Path(model_dir).resolve().parents:
+        if q.name.startswith("aggregated_"):
+            return q.parent.name
+    return Path(model_dir).resolve().parent.name
+
+
+def compare_exchange(dir_a, dir_b, out_file=None):
+    """--compare_exchange: pooled groups of channel A vs channel B (and within A), Fisher exact tests."""
+    A, B = Path(dir_a), Path(dir_b)
+    na, nb = channel_name(A), channel_name(B)
+    ha = pd.read_csv(A / "tables" / "handover_exchange_arrivals.csv")
+    hb = pd.read_csv(B / "tables" / "handover_exchange_arrivals.csv")
+    groups = {}
+    for name, h in ((na, ha), (nb, hb)):
+        for grp, g in h.groupby(h["site"].map(exchange_group)):
+            groups[(name, grp)] = exchange_counts(g)
+    girk1 = [k for k in groups if k[1].startswith("GIRK1")]
+    pairs = [(k1, k2) for k1 in girk1 for k2 in groups if k2 != k1 and k2[1] == "Glu152"]   # GIRK1 vs every Glu152
+    pairs += [((na, "Glu152"), (nb, "Glu152"))] if (na, "Glu152") in groups and (nb, "Glu152") in groups else []
+    quantities = [("exchange (left within 1 ns)", "exchanges", "arrivals_with_resident"),
+                  ("resident left > 1 ns before the arrival", "resident_left_before", "arrivals_with_resident"),
+                  ("resident left > 1 ns after the arrival", "resident_left_after", "arrivals_with_resident"),
+                  ("resident present at the arrival", "arrivals_with_resident", "arrivals")]
+    rows = []
+    for k1, k2 in pairs:
+        c1, c2 = groups[k1], groups[k2]
+        for label, num, den in quantities:
+            a, n1, c, n2 = c1[num], c1[den], c2[num], c2[den]
+            b, d = n1 - a, n2 - c
+            odds = (a * d / (b * c)) if b * c else float("inf")
+            rows.append({"group_1": f"{k1[0]} {k1[1]}", "group_2": f"{k2[0]} {k2[1]}", "quantity": label,
+                         "count_1": a, "n_1": n1, "pct_1": round(100 * a / n1, 2) if n1 else float("nan"),
+                         "count_2": c, "n_2": n2, "pct_2": round(100 * c / n2, 2) if n2 else float("nan"),
+                         "odds_ratio": round(odds, 3), "fisher_p_two_sided": float(f"{fisher_two_sided(a, b, c, d):.3g}")})
+    out = Path(out_file) if out_file else A / "tables" / f"handover_exchange_pooled_comparison_{na}_vs_{nb}.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(out, index=False)
+    print(f"  pooled exchange comparison -> {out}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
