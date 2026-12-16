@@ -48,6 +48,7 @@ def groups(g12_dir, g2_dir):
 
 def draw(axes, g12_dir, g2_dir):
     """axes: list of 3 axes (top to bottom), sharing x."""
+    fs = plt.rcParams["font.size"]           # text sizes follow the current font size
     for ax, (name, c, g) in zip(axes, groups(g12_dir, g2_dir)):
         n = len(g)
         fn = float(g.frame_ns.iloc[0])
@@ -62,14 +63,14 @@ def draw(axes, g12_dir, g2_dir):
         h, _ = np.histogram(lag, bins=edges)
         ax.axvspan(-WINDOW, WINDOW, color="#ececec", zorder=0, lw=0)
         ax.bar(edges[:-1], 100 * h / n, width=fn, align="edge", color=c, edgecolor="white", lw=0.4, zorder=2)
-        ax.text(0.01, 0.95, f"{name}  (n = {n})", transform=ax.transAxes, fontsize=6.5, va="top")
+        ax.text(0.01, 0.95, f"{name}\nn = {n}", transform=ax.transAxes, fontsize=fs - 0.5, va="top")
         ax.text(0.99, 0.95, f"exchange {100*ex/n:.0f}%\nleft before {100*before/n:.0f}%",
-                transform=ax.transAxes, fontsize=6.5, va="top", ha="right", color=INK)
+                transform=ax.transAxes, fontsize=fs - 0.5, va="top", ha="right", color=INK)
         ax.set_ylim(0, 28)
         ax.set_yticks([0, 10, 20])
         ax.set_xlim(-XLIM, XLIM)
     axes[0].text(0, 1.02, "exchange (±1 ns)", transform=axes[0].get_xaxis_transform(),
-                 ha="center", va="bottom", fontsize=6, color=GREY)
+                 ha="center", va="bottom", fontsize=fs - 1, color=GREY)
     axes[1].set_ylabel("% of arrivals with a previous occupant")
     axes[-1].set_xlabel("Previous occupant left (ns) relative to new arrival")
     axes[-1].set_xticks(np.arange(-6, 7, 2))

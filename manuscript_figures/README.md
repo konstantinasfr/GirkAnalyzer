@@ -42,7 +42,7 @@ python manuscript_figures/fig6.py --results /path/results --g12_perm /path/G12/p
 | `fig7.py` | all three panels together | all of the above |
 
 ```bash
-python3 manuscript_figures/fig7.py --results /path/results --out Figure7
+python3 manuscript_figures/fig7.py --results /path/results --out Figure7          # --bc_font 8.5 sets the text size in panels B and C
 ```
 Single panels: `fig7_routes.py`, `fig7_exchange.py`, `fig7_last_stop.py` with `--g12 /path/results/G12/aggregated_site_chain/t3.5_d10_stride5/residue_a5b3 --g2 /path/results/G2/aggregated_site_chain/t3.5_d2/residue_a5b3 --out <name>`.
 `--top_n` (A) changes how many next stops are drawn per residue.

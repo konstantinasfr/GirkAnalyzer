@@ -21,6 +21,7 @@ from style import COLOR, INK, GREY, save
 
 def draw(ax, residue_dirs):
     """residue_dirs: {"GIRK1/2": folder, "GIRK2": folder}"""
+    fs = plt.rcParams["font.size"]           # text sizes follow the current font size
     x, ticks, labels, groups = 0.0, [], [], []
     for j, (ch, d) in enumerate(residue_dirs.items()):
         t = pd.read_csv(os.path.join(d, "tables", "last_subunit_before_exit.csv"))
@@ -34,7 +35,7 @@ def draw(ax, residue_dirs):
                         lw=0.8, capsize=2.5, capthick=0.8)
             if r.subunit == "G1":
                 ax.text(x, r.ci95_high + 1.5, f"{y:.0f}%", ha="center", va="bottom",
-                        fontsize=7, fontweight="bold")
+                        fontsize=fs, fontweight="bold")
             print(f"7C  {ch} {r.subunit}: {y:.2f} ({r.ci95_low}-{r.ci95_high}), {r.ions} ions")
             ticks.append(x)
             labels.append("GIRK1" if r.subunit == "G1" else r.subunit)
@@ -42,15 +43,15 @@ def draw(ax, residue_dirs):
             x += 1
         groups.append((np.mean(xs), ch))
     ax.plot([ticks[0] - 0.6, ticks[-1] + 0.45], [25, 25], ls=(0, (3, 2)), color=GREY, lw=0.7, zorder=0)
-    ax.text(ticks[-1] + 0.5, 25, "25%", color=GREY, fontsize=6, ha="left", va="center")
+    ax.text(ticks[-1] + 0.5, 25, "25%", color=GREY, fontsize=fs - 1, ha="left", va="center")
     ax.set_xlim(ticks[0] - 0.6, ticks[-1] + 1.3)
-    ax.set_xticks(ticks, labels, fontsize=6.5)
+    ax.set_xticks(ticks, labels, fontsize=fs - 0.5)
     ax.set_ylim(0, 75)
     ax.set_yticks([0, 20, 40, 60])
     ax.set_ylabel("Last stop (% of ions that stopped)")
     for xm, ch in groups:
         ax.text(xm, -0.17, ch, transform=ax.get_xaxis_transform(), ha="center",
-                fontsize=7, fontweight="bold")
+                fontsize=fs, fontweight="bold")
 
 
 def main():
