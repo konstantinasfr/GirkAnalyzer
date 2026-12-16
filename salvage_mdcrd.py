@@ -65,6 +65,10 @@ POTASSIUM = ("K+", "K")
 CHLORIDE = ("Cl-", "CL", "CLA", "CL-")
 
 
+class BinaryTrajectoryError(Exception):
+    """The file is a binary NetCDF trajectory, not ASCII mdcrd."""
+
+
 class FrameLayout:
     """Byte layout of the coordinate block of one frame."""
 
@@ -105,6 +109,12 @@ def iter_mdcrd(path, n_atoms, log):
     lay = FrameLayout(n_atoms)
     full = LINE_LEN
     with open(path, "rb") as f:
+        magic = f.read(4)
+        if magic[:3] == b"CDF" or magic == b"\x89HDF":
+            raise BinaryTrajectoryError(
+                f"{path} is a binary NetCDF file (Amber ioutfm=1), not ASCII mdcrd. "
+                f"It cannot overflow; use check_nc_pieces.py on it instead.")
+        f.seek(0)
         f.readline()                                  # title
         frame = 0
         while True:
@@ -327,6 +337,11 @@ def main(argv=None):
     for m in a.mdcrd:
         if not Path(m).is_file():
             sys.exit(f"not found: {m}")
+        with open(m, "rb") as fh:
+            magic = fh.read(4)
+        if magic[:3] == b"CDF" or magic == b"\x89HDF":
+            sys.exit(f"{m} is a binary NetCDF trajectory (Amber ioutfm=1), not ASCII mdcrd: "
+                     f"it cannot have '********' overflow. Use check_nc_pieces.py instead.")
     run(a.top, a.mdcrd, report=a.report, out=a.out, dt_ps=a.dt_ps, max_frames=a.max_frames)
 
 
