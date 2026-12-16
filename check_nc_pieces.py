@@ -8,8 +8,10 @@ directly (no cpptraj, no MDAnalysis reader) and, frame by frame, checks:
   * the box (cell_lengths): missing, zero, NaN, or a jump vs. the previous frame;
   * coordinates: NaN/inf, |x| > 10000 A, atoms sitting at exactly (0,0,0);
   * the protein (needs --top): largest displacement of any protein atom since
-    the previous frame, and protein radius of gyration. A real blow-up shows up
-    as a sudden jump here; a broken write shows up as zeros/NaN.
+    the previous frame (minimum image, flagged above 30 A). A real blow-up
+    shows up here;
+    a broken write shows up as zeros/NaN/bad box. The per-frame CSV always has
+    the largest step and Rg, so you can look at them yourself.
 
 It prints, for each piece, its frame count, the frame range it occupies in
 the combined trajectory, and the first bad frame (if any), and writes a
@@ -33,7 +35,7 @@ import numpy as np
 from scipy.io import netcdf_file
 
 HUGE = 1.0e4          # A
-JUMP_PROTEIN = 10.0   # A between consecutive frames: impossible for a bonded protein atom
+JUMP_PROTEIN = 30.0   # A between frames (minimum image): a flexible terminus can move ~10 A in 75 ps
 BOX_JUMP = 0.05       # relative box change between consecutive frames
 
 
@@ -95,7 +97,10 @@ def check_piece(path, prot, global_start, writer, log=print):
             if np.isfinite(p).all():
                 rg = float(np.sqrt(((p - p.mean(0)) ** 2).sum(1).mean()))
                 if prev_prot is not None:
-                    dmax = float(np.sqrt(((p - prev_prot) ** 2).sum(1)).max())
+                    d = p - prev_prot
+                    if not box_bad:                                # ignore periodic wrapping jumps
+                        d -= box[:3] * np.round(d / box[:3])
+                    dmax = float(np.sqrt((d ** 2).sum(1)).max())
                 prev_prot = p
         why = []
         if n_nan:
@@ -173,6 +178,7 @@ def main(argv=None):
     print(f"  total frames: {g}")
     if a.report:
         print(f"  per-frame CSV: {a.report}")
+
 
 
 if __name__ == "__main__":
