@@ -30,7 +30,7 @@ def main():
     p.add_argument("--run", type=int, default=8, help="example ion for panel B (GIRK1/2)")
     p.add_argument("--event", type=int, default=16)
     p.add_argument("--frame_ns", type=float, default=0.375)
-    p.add_argument("--dots_on_bars", action="store_true")
+    p.add_argument("--dots_beside", action="store_true", help="panel A: run dots next to the bars")
     p.add_argument("--out", default="Figure6")
     a = p.parse_args()
 
@@ -43,7 +43,7 @@ def main():
                           left=0.075, right=0.985, top=0.94, bottom=0.09)
     axA, axB = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])
     axC, axD = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
-    A.draw(axA, {"GIRK1/2": a.g12_perm, "GIRK2": a.g2_perm}, dots_on_bars=a.dots_on_bars)
+    A.draw(axA, {"GIRK1/2": a.g12_perm, "GIRK2": a.g2_perm}, dots_beside=a.dots_beside)
     B.draw(axB, g12, a.run, a.event, a.frame_ns, a.residue, "GIRK1/2")
     CD.draw(axC, res, "C")
     CD.draw(axD, res, "D")

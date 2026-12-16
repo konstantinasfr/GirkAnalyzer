@@ -33,7 +33,7 @@ python manuscript_figures/fig6.py --results /path/results --g12_perm /path/G12/p
 ```
 
 Options
-- `--dots_on_bars` (A and the full figure): draw the per-run dots on the bars instead of beside them.
+- `--dots_beside` (A and the full figure): draw the per-run dots next to the bars instead of on them.
 - `--metric` (A): `Full_Permeations_Total` (default), `Full_Permeations_Unique` or `HBC_Permeations`.
 - `--run`, `--event` (B): any other ion from `events.csv`; use `--channel GIRK2 --frame_ns 0.4` for a GIRK2 ion.
 - `python <script> --help` lists everything.
