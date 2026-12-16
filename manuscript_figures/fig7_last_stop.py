@@ -46,8 +46,8 @@ def draw(ax, residue_dirs):
     ax.text(ticks[-1] + 0.5, 25, "25%", color=GREY, fontsize=fs - 1, ha="left", va="center")
     ax.set_xlim(ticks[0] - 0.6, ticks[-1] + 1.3)
     ax.set_xticks(ticks, labels, fontsize=fs - 0.5)
-    ax.set_ylim(0, 75)
-    ax.set_yticks([0, 20, 40, 60])
+    ax.set_ylim(0, 100)
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
     ax.set_ylabel("Last stop (% of ions that stopped)")
     for xm, ch in groups:
         ax.text(xm, -0.17, ch, transform=ax.get_xaxis_transform(), ha="center",
