@@ -32,7 +32,22 @@ python manuscript_figures/fig6_stops_by_subunit.py --g12 /path/results/G12/aggre
 python manuscript_figures/fig6.py --results /path/results --g12_perm /path/G12/permeation_summary --g2_perm /path/G2/permeation_summary --out Figure6
 ```
 
-Options
+## Figure 7
+
+| Script | Panel | Reads |
+|---|---|---|
+| `fig7_routes.py` | A, each residue's 2 most frequent next stops; moves into GIRK1 in colour (thickness and colour = %), others grey | `residue_a5b3/tables/departures_next_residue.csv` |
+| `fig7_exchange.py` | B, when the previous occupant leaves relative to a new arrival (±1 ns = exchange) | `residue_a5b3/tables/handover_exchange_arrivals.csv` |
+| `fig7_last_stop.py` | C, subunit of the last stop before leaving the cavity | `residue_a5b3/tables/last_subunit_before_exit.csv` |
+| `fig7.py` | all three panels together | all of the above |
+
+```bash
+python3 manuscript_figures/fig7.py --results /path/results --out Figure7
+```
+Single panels: `fig7_routes.py`, `fig7_exchange.py`, `fig7_last_stop.py` with `--g12 /path/results/G12/aggregated_site_chain/t3.5_d10_stride5/residue_a5b3 --g2 /path/results/G2/aggregated_site_chain/t3.5_d2/residue_a5b3 --out <name>`.
+`--top_n` (A) changes how many next stops are drawn per residue.
+
+Options (Figure 6)
 - `--dots_beside` (A and the full figure): draw the per-run dots next to the bars instead of on them.
 - `--metric` (A): `Full_Permeations_Total` (default), `Full_Permeations_Unique` or `HBC_Permeations`.
 - `--run`, `--event` (B): any other ion from `events.csv`; use `--channel GIRK2 --frame_ns 0.4` for a GIRK2 ion.
