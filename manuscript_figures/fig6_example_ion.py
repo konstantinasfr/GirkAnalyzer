@@ -2,7 +2,10 @@
 Fig. 6B - how stops are defined, shown for one ion, frame by frame.
 
 Each dot is one frame, placed on the nearest residue within 3.5 A (the `contact`
-column of frames_all.csv) or on "No residue within 3.5 A". Stops come from
+column of frames_all.csv). Rows follow the pore from top to bottom: selectivity
+filter (where the ion starts, t = 0), the Glu ring, the lower Asp/Asn ring, and
+below the cavity (where it ends). Frames with no residue within 3.5 A sit in a
+separate strip underneath, since their height in the pore is not recorded. Stops come from
 visits.csv (>=2 consecutive frames at one residue) and are shaded; contacts that
 are not part of a stop are open circles ("1 frame: not a stop").
 
@@ -46,11 +49,14 @@ def draw(ax, stride_dir, run, event, frame_ns, residue="residue_a5b3", channel="
     print(f"6B  run {run}, event {event}, ion {ev.ion_id}: {ev.path}")
     print(fr[["frame", "contact"]].to_string(index=False))
 
-    # rows: GIRK1 residues on top, then the others, then "no residue"
+    # rows follow the pore from top to bottom: selectivity filter, Glu ring, lower ring (Asp/Asn),
+    # then "left the cavity"; frames with no residue within 3.5 A go in a separate strip underneath
     sites = list(fr.contact.dropna().unique())
-    order = [s for s in ["E141.G1", "D173.G1"] if s in sites] + sorted(s for s in sites if not s.endswith(".G1"))
-    rows = {s: len(order) - k for k, s in enumerate(order)}
-    rows[None] = 0
+    glu = [s for s in ["E141.G1"] if s in sites] + sorted(s for s in sites if s.startswith("E") and not s.endswith(".G1"))
+    low = [s for s in ["D173.G1"] if s in sites] + sorted(s for s in sites if not s.startswith("E") and not s.endswith(".G1"))
+    order = ["SF"] + glu + low + ["EXIT"]
+    rows = {s: len(order) - k for k, s in enumerate(order)}     # SF on top ... EXIT at 1
+    rows[None] = -0.4                                           # strip below the axis break
 
     in_stop = set()
     for _, s in vis.iterrows():
@@ -59,42 +65,49 @@ def draw(ax, stride_dir, run, event, frame_ns, residue="residue_a5b3", channel="
         ax.text((a + b) / 2, y + 0.3, "stop", ha="center", va="bottom", fontsize=6, color=c)
         in_stop.update(range(int(s.start), int(s.end) + 1))
 
-    xs, ys = [], []
+    path = [(0.0, rows["SF"])]                                  # left the filter at t = 0
+    xs = []
     for _, r in fr.iterrows():
         site = r.contact if isinstance(r.contact, str) else None
         x, y = (r.frame - t0) * frame_ns, rows[site]
-        xs.append(x); ys.append(y)
-        if y == 0:
+        xs.append(x)
+        if site is None:
             ax.plot(x, y, "o", ms=3.2, color=POINT, zorder=3)
-        elif r.frame in in_stop:
+            continue
+        path.append((x, y))
+        if r.frame in in_stop:
             ax.plot(x, y, "o", ms=4, color=c, zorder=3)
         else:
             ax.plot(x, y, "o", ms=4, mfc="white", mec=c, mew=0.8, zorder=3)
-    ax.plot(xs, ys, color="#bdbdbd", lw=0.6, zorder=2)
+    path.append((xs[-1], rows["EXIT"]))                         # left the cavity at the last frame
+    px, py = zip(*path)
+    ax.plot(px, py, color="#bdbdbd", lw=0.6, zorder=2)
+    ax.plot(0, rows["SF"], "s", ms=4.5, color="#555555", zorder=3)
+    ax.plot(xs[-1], rows["EXIT"], "v", ms=5, color="#555555", zorder=3)
+    ax.text(0.15, rows["SF"], "left the filter", fontsize=6, color=GREY, va="center")
+    ax.text(xs[-1] - 0.15, rows["EXIT"], "left the cavity", fontsize=6, color=GREY, va="center", ha="right")
 
-    single = [(x, y) for x, y, f in zip(xs, ys, fr.frame) if y > 0 and f not in in_stop]
+    single = [(x, rows[r.contact]) for (_, r) in fr.iterrows()
+              if isinstance(r.contact, str) and r.frame not in in_stop
+              for x in [(r.frame - t0) * frame_ns]]
     if single:  # label the first single-frame contact only
         x, y = single[0]
         ax.annotate("", xy=(x, y + 0.12), xytext=(x + 0.15, y + 0.7),
                     arrowprops=dict(arrowstyle="-", color=GREY, lw=0.5))
         ax.text(x + 0.15, y + 0.75, "1 frame: not a stop", fontsize=6, color=GREY, va="bottom")
 
-    ax.set_yticks(list(rows.values()), [label(s) for s in order] + ["No residue\nwithin 3.5 Å"])
-    ax.set_ylim(-0.5, len(order) + 0.75)
+    names = {"SF": "Selectivity filter", "EXIT": "Below the cavity"}
+    ax.set_yticks([rows[s] for s in order] + [rows[None]],
+                  [names.get(s) or label(s) for s in order] + ["No residue\nwithin 3.5 Å"])
+    ax.axhline(0.3, color="#9e9e9e", lw=0.6, ls=(0, (2, 2)), zorder=0)   # break between pore rows and the strip
+    ax.set_ylim(-0.9, len(order) + 0.75)
     ax.set_xlabel("Time after leaving the selectivity filter (ns)")
     ax.spines["left"].set_visible(False)
     ax.tick_params(axis="y", length=0)
     ax.grid(axis="y", color="#ececec", lw=0.6, zorder=0)
     ax.text(1.0, 1.04, f"{channel}, run {run}, ion {ev.ion_id}; one dot per frame ({frame_ns:g} ns)",
             transform=ax.transAxes, ha="right", color=GREY, fontsize=6.5)
-    if ys[-1] == 0:
-        ax.text(xs[-1], 0.22, "left cavity", ha="center", va="bottom", fontsize=6, color=GREY)
-        ax.set_xlim(-0.3, xs[-1] + 0.3)
-    else:
-        ax.annotate("left cavity", xy=(xs[-1] + 0.15, ys[-1]), xytext=(xs[-1] + 0.45, ys[-1] - 0.7),
-                    fontsize=6, color=GREY, ha="left", va="center",
-                    arrowprops=dict(arrowstyle="<-", color=GREY, lw=0.5))
-        ax.set_xlim(-0.3, xs[-1] + 1.6)
+    ax.set_xlim(-0.3, xs[-1] + 0.3)
 
 
 def main():
@@ -107,7 +120,7 @@ def main():
     p.add_argument("--channel", default="GIRK1/2", choices=["GIRK1/2", "GIRK2"])
     p.add_argument("--out", default="Fig6B")
     a = p.parse_args()
-    fig, ax = plt.subplots(figsize=(4.3, 2.3))
+    fig, ax = plt.subplots(figsize=(4.3, 2.6))
     draw(ax, a.stride_dir, a.run, a.event, a.frame_ns, a.residue, a.channel)
     save(fig, a.out)
 
