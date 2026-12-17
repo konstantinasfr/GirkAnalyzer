@@ -4,8 +4,8 @@ Fig. 6B - how stops are defined, shown for one ion, frame by frame.
 Each dot is one frame, placed on the nearest residue within 3.5 A (the `contact`
 column of frames_all.csv). Rows follow the pore from top to bottom: selectivity
 filter (where the ion starts, t = 0), the Glu ring, the lower Asp/Asn ring, and
-below the cavity (where it ends). Frames with no residue within 3.5 A sit in a
-separate strip underneath, since their height in the pore is not recorded. Stops come from
+"in the cavity, no residue within 3.5 A", and below the cavity (where it ends).
+The line joins every frame in time order. Stops come from
 visits.csv (>=2 consecutive frames at one residue) and are shaded; contacts that
 are not part of a stop are open circles ("1 frame: not a stop").
 
@@ -54,9 +54,8 @@ def draw(ax, stride_dir, run, event, frame_ns, residue="residue_a5b3", channel="
     sites = list(fr.contact.dropna().unique())
     glu = [s for s in ["E141.G1"] if s in sites] + sorted(s for s in sites if s.startswith("E") and not s.endswith(".G1"))
     low = [s for s in ["D173.G1"] if s in sites] + sorted(s for s in sites if not s.startswith("E") and not s.endswith(".G1"))
-    order = ["SF"] + glu + low + ["EXIT"]
+    order = ["SF"] + glu + low + [None, "EXIT"]
     rows = {s: len(order) - k for k, s in enumerate(order)}     # SF on top ... EXIT at 1
-    rows[None] = -0.4                                           # strip below the axis break
 
     in_stop = set()
     for _, s in vis.iterrows():
@@ -71,10 +70,10 @@ def draw(ax, stride_dir, run, event, frame_ns, residue="residue_a5b3", channel="
         site = r.contact if isinstance(r.contact, str) else None
         x, y = (r.frame - t0) * frame_ns, rows[site]
         xs.append(x)
+        path.append((x, y))
         if site is None:
             ax.plot(x, y, "o", ms=3.2, color=POINT, zorder=3)
             continue
-        path.append((x, y))
         if r.frame in in_stop:
             ax.plot(x, y, "o", ms=4, color=c, zorder=3)
         else:
@@ -97,10 +96,9 @@ def draw(ax, stride_dir, run, event, frame_ns, residue="residue_a5b3", channel="
         ax.text(x + 0.15, y + 0.75, "1 frame: not a stop", fontsize=6, color=GREY, va="bottom")
 
     names = {"SF": "Selectivity filter", "EXIT": "Below the cavity"}
-    ax.set_yticks([rows[s] for s in order] + [rows[None]],
-                  [names.get(s) or label(s) for s in order] + ["No residue\nwithin 3.5 Å"])
-    ax.axhline(0.3, color="#9e9e9e", lw=0.6, ls=(0, (2, 2)), zorder=0)   # break between pore rows and the strip
-    ax.set_ylim(-0.9, len(order) + 0.75)
+    names[None] = "In the cavity, no\nresidue within 3.5 Å"
+    ax.set_yticks([rows[s] for s in order], [names.get(s) or label(s) for s in order])
+    ax.set_ylim(0.5, len(order) + 0.75)
     ax.set_xlabel("Time after leaving the selectivity filter (ns)")
     ax.spines["left"].set_visible(False)
     ax.tick_params(axis="y", length=0)
