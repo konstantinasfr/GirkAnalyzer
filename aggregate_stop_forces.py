@@ -112,8 +112,10 @@ def plot_by_load(t, out, moment="depart_last", ylabel="Axial force at departure\
              ("water_cavity", "cavity water", "#4393C3", "-"), ("protein_rest", "rest of protein", "#999999", "-"),
              ("total_core", "K⁺ + rings + cavity water", "#000000", "-"),
              ("total_protein", "… + rest of protein", "#000000", "--")]
-    fig, axes = plt.subplots(1, 2, figsize=(8.6, 3.0), sharey=True)
-    for ax, ch in zip(axes, CHANNELS):
+    chans = [ch for ch in CHANNELS if (t.channel == ch).any()]
+    fig, axes = plt.subplots(1, len(chans), figsize=(1.0 + 3.8 * len(chans), 3.0), sharey=True, squeeze=False)
+    axes = axes[0]
+    for ax, ch in zip(axes, chans):
         s = t[(t.channel == ch) & (t.moment == moment) & (t.n >= MIN_N)].sort_values("load")
         ax.axhline(0, color="#bbbbbb", lw=0.8)
         for col, lab, c, ls in parts:
@@ -130,7 +132,7 @@ def plot_by_load(t, out, moment="depart_last", ylabel="Axial force at departure\
         ax.set_xlabel(xlabel)
         ax.set_xticks(s.load)
     axes[0].set_ylabel(ylabel)
-    axes[1].legend(fontsize=6.5, frameon=False, loc="upper left", bbox_to_anchor=(1.02, 1))
+    axes[-1].legend(fontsize=6.5, frameon=False, loc="upper left", bbox_to_anchor=(1.02, 1))
     fig.tight_layout()
     fig.savefig(out, dpi=300)
     plt.close(fig)
@@ -159,15 +161,22 @@ def plot_depart_vs_mid(df, out):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--g12", required=True, help="results folder with RUN*/stop_forces (GIRK1/2)")
-    p.add_argument("--g2", required=True, help="results folder with RUN*/stop_forces (GIRK2)")
+    p.add_argument("--g12", default=None, help="results folder with RUN*/stop_forces (GIRK1/2)")
+    p.add_argument("--g2", default=None, help="results folder with RUN*/stop_forces (GIRK2)")
     p.add_argument("--out_dir", required=True)
     p.add_argument("--g12_every_frame", action="store_true",
                    help="GIRK1/2 from RUN*/stop_forces_every_frame (every 0.075 ns frame) instead of "
                         "RUN*/stop_forces (every 5th frame, 0.375 ns, matching GIRK2's 0.4 ns)")
     a = p.parse_args()
+    if not (a.g12 or a.g2):
+        p.error("give --g12, --g2 or both")
     os.makedirs(a.out_dir, exist_ok=True)
-    df = pd.concat([load_channel(a.g12, "GIRK1/2", "stop_forces_every_frame" if a.g12_every_frame else "stop_forces"), load_channel(a.g2, "GIRK2")], ignore_index=True)
+    parts = []
+    if a.g12:
+        parts.append(load_channel(a.g12, "GIRK1/2", "stop_forces_every_frame" if a.g12_every_frame else "stop_forces"))
+    if a.g2:
+        parts.append(load_channel(a.g2, "GIRK2"))
+    df = pd.concat(parts, ignore_index=True)
     df[df.moment_class != "escape"].to_csv(os.path.join(a.out_dir, "stop_forces_all.csv"), index=False)
     t = by_load(df)
     t.to_csv(os.path.join(a.out_dir, "stop_forces_by_load.csv"), index=False)
@@ -179,7 +188,7 @@ def main():
     for c in ("total_protein_c12", "total_protein_c16", "total_protein_c20", "total_protein_c25"):
         if c in df:
             print(f"  cutoff check, mean {c}: " + ", ".join(
-                f"{ch} {df[(df.channel == ch) & (df.moment == 'depart')][c].mean():+.2f}" for ch in CHANNELS))
+                f"{ch} {df[(df.channel == ch) & (df.moment == 'depart')][c].mean():+.2f}" for ch in CHANNELS if (df.channel == ch).any()))
     plot_by_load(t, os.path.join(a.out_dir, "stop_forces_by_load.png"))
     plot_depart_vs_mid(df, os.path.join(a.out_dir, "stop_forces_depart_vs_mid.png"))
     if "total_core_mag" in t:
@@ -193,7 +202,7 @@ def main():
         print(show.to_string(index=False))
         e = df[df.moment_class == "escape"]
         print("  escape duration (ns), median: " + ", ".join(
-            f"{ch} {e[e.channel == ch].duration_ns.median():.2f}" for ch in CHANNELS))
+            f"{ch} {e[e.channel == ch].duration_ns.median():.2f}" for ch in CHANNELS if (df.channel == ch).any()))
         plot_by_load(t, os.path.join(a.out_dir, "stop_forces_escape_by_load.png"), moment="escape",
                      ylabel="Mean axial force during escape\n(kcal/mol/Å, + = out)",
                      xlabel="Other K⁺ in the cavity (mean over escape)")
