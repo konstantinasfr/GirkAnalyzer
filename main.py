@@ -95,6 +95,16 @@ def main():
                         help="Run only the classical cavity ESP (cavity_esp_classical) for this run and stop; for G12 "
                              "it also computes the potential without E141 and without D173. Skips the ion tracking "
                              "and every other analysis.")
+    parser.add_argument("--stop_forces_only", action="store_true",
+                        help="Run only the Coulomb forces on the permeating K+ at its stops, at cavity exit and "
+                             "during escape (analysis/stop_forces.py) for this run and stop. Needs the pooled "
+                             "site-chain results (aggregate_site_chain.py). Results in results_dir/stop_forces/.")
+    parser.add_argument("--stop_forces_site_chain_dir", default=None,
+                        help="aggregated_site_chain/<settings> folder with residue_a5b3/events.csv and visits.csv. "
+                             "Default: <results>/<channel_type>/aggregated_site_chain/t3.5_d10_stride5 for G12, "
+                             "t3.5_d2 otherwise")
+    parser.add_argument("--stop_forces_stride", type=int, default=None,
+                        help="stride of that site-chain analysis (default 5 for G12, 1 otherwise)")
     parser.add_argument("--hbc_open_closed_only", action="store_true",
                         help="Run only the HBC open vs closed analysis (analysis/hbc_open_closed.py) for "
                              "this run and stop. Results in results_dir/hbc_open_closed/.")
@@ -866,6 +876,23 @@ def main():
             drop_girk1=(args.channel_type == "G12"),  # also the potential without E141 and without D173
         )
         raise SystemExit("--esp_only: done.")
+
+    if args.stop_forces_only:
+        from analysis.stop_forces import run_stop_forces_for_run
+        is_g12 = args.channel_type == "G12"
+        sc_dir = args.stop_forces_site_chain_dir or (
+            results_dir.parent / "aggregated_site_chain" / ("t3.5_d10_stride5" if is_g12 else "t3.5_d2"))
+        run_stop_forces_for_run(
+            u,
+            cfg=dict(sf_up=upper1, sf_low=lower1, glu=glu_residues, asn=asn_residues, dt=frame_duration,
+                     stride=args.stop_forces_stride or (5 if is_g12 else 1)),
+            site_chain_dir=sc_dir,
+            run=run_number,
+            out_dir=results_dir / "stop_forces",
+            window_ns=0.75,    # averaging window at each stop
+            cutoff=20.0,       # residue-based cutoff (A)
+        )
+        raise SystemExit("--stop_forces_only: done.")
 
     if args.hbc_open_closed_only:
         from analysis.hbc_open_closed import run_hbc_open_closed

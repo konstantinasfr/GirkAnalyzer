@@ -54,7 +54,8 @@ stride-5 frame s is trajectory frame 5*s.
 Only the ions of the site-chain analysis are used (events.csv / visits.csv of <residue>: ions that
 entered the cavity after equilibration), the same as in Figs. 6-7 and Tables S6-S11.
 
-USAGE (one run at a time, on the machine with the trajectories)
+USAGE: from main.py (python3 main.py --channel_type G12 --run_number 3 --stop_forces_only), or
+standalone, one run at a time, on the machine with the trajectories:
     python3 analysis/stop_forces.py --system G12 --run 3 \
         --site_chain_dir /path/girk_analyser_results/G12/aggregated_site_chain/t3.5_d10_stride5
     python3 analysis/stop_forces.py --system G2 --run 0 \
@@ -320,6 +321,38 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
     return pd.DataFrame(rows)
 
 
+def run_stop_forces_for_run(u, cfg, site_chain_dir, run, out_dir, residue="residue_a5b3",
+                            window_ns=0.75, cutoff=20.0):
+    """Entry point used by main.py and by this script's command line.
+
+    u              Universe of protein.nc with prmtop charges (main.py's `u`)
+    cfg            dict(sf_up, sf_low, glu, asn, dt, stride): upper1, lower1, glu_residues,
+                   asn_residues, frame_duration of main.py, and the stride of the site-chain analysis
+    site_chain_dir aggregated_site_chain/<settings> folder holding <residue>/events.csv, visits.csv
+    out_dir        where stop_forces_RUN<run>.csv is written
+    """
+    res = Path(site_chain_dir) / residue
+    events = pd.read_csv(res / "events.csv")
+    visits = pd.read_csv(res / "visits.csv").merge(events[["run", "event"]], on=["run", "event"])
+    run = int(run)
+    if not (events.run == run).any():
+        print(f"stop_forces: run {run} has no analysed ions in {res / 'events.csv'}; nothing to do")
+        return None
+    df = run_stop_forces(u, cfg, events, visits, run, window_ns, cutoff)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    f = out / f"stop_forces_RUN{run}.csv"
+    df.to_csv(f, index=False)
+    dep = df[df.moment == "depart"]
+    print(f"saved {f}: {len(dep)} stops, {int((df.moment == 'exit').sum())} cavity exits, "
+          f"{int((df.moment == 'escape').sum())} escapes")
+    if len(dep):
+        print("  mean force at departure (kcal/mol/A): axial (+ = out), magnitude")
+        for g in OUT:
+            print(f"    {g:13s} {dep[g].mean():+8.3f} {dep[g + '_mag'].mean():8.3f}")
+    return df
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--system", required=True, choices=sorted(SYSTEMS))
@@ -339,25 +372,10 @@ def main():
     cfg = SYSTEMS[a.system]
     d = cfg["traj_dir"].format(run=a.run)
     top, traj = a.top or f"{d}/com_4fs.prmtop", a.traj or f"{d}/protein.nc"
-    res = Path(a.site_chain_dir) / a.residue
-    events = pd.read_csv(res / "events.csv")
-    visits = pd.read_csv(res / "visits.csv").merge(events[["run", "event"]], on=["run", "event"])
-    if not (events.run == a.run).any():
-        sys.exit(f"run {a.run} has no analysed ions in {res / 'events.csv'}")
     print(f"{a.system} RUN{a.run}: {top}\n  {traj}")
     u = mda.Universe(top, traj)
-    df = run_stop_forces(u, cfg, events, visits, a.run, a.window_ns, a.cutoff)
     out = Path(a.out_dir or f"{ROOT}/girk_analyser_results/{a.system}/RUN{a.run}/stop_forces")
-    out.mkdir(parents=True, exist_ok=True)
-    f = out / f"stop_forces_RUN{a.run}.csv"
-    df.to_csv(f, index=False)
-    dep = df[df.moment == "depart"]
-    print(f"saved {f}: {len(dep)} stops, {int((df.moment == 'exit').sum())} cavity exits")
-    if len(dep):
-        print("  mean force at departure (kcal/mol/A): axial (+ = out), magnitude")
-        for g in OUT:
-            print(f"    {g:13s} {dep[g].mean():+8.3f} {dep[g + '_mag'].mean():8.3f}")
-
+    run_stop_forces_for_run(u, cfg, a.site_chain_dir, a.run, out, a.residue, a.window_ns, a.cutoff)
 
 if __name__ == "__main__":
     main()
