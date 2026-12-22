@@ -45,6 +45,13 @@ MOMENTS (one row each)
     escape   EVERY frame from the end of the ion's last stop to leaving the cavity; for an ion that
              never stopped (direct crossing, direct = 1), every frame from leaving the SF to leaving
              the cavity. One row per ion, the mean over those frames.
+WATER STRUCTURE (same frames): wcav_n cavity waters; wcav_dip their mean dipole direction along the
+pore axis (cosine; +1 = the H atoms point out towards the HBC, -1 = towards the SF); wnear_above_n /
+wnear_below_n cavity waters with O within 6 A of the ion, above it (SF side) / below it (HBC side), and
+wnear_above_dip / wnear_below_dip their mean dipole direction; wshell_n waters with O within 3.5 A of
+the ion (first hydration shell). A water hydrating the ion turns its O towards it: one above the ion then
+has dip ~ -1, one below ~ +1.
+
 Forces are averaged over the frames of the site-chain analysis inside the window (GIRK1/2: every 5th
 frame of protein.nc, 0.375 ns apart; GIRK2: every frame, 0.4 ns), so the two channels are compared at
 the same time resolution (--every_frame / step=1: every trajectory frame instead). `load` is the number of other K+ in the cavity at the moment itself (the last frame of
@@ -82,6 +89,9 @@ WATER_O = "name O OW OH2"
 GROUPS = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "protein_rest", "water_cavity",
           "water_other", "Cl", "other"]
 CUTOFF_CHECK = (12.0, 16.0, 20.0, 25.0)
+NEAR, SHELL = 6.0, 3.5        # water near the ion (A, O-K+), first hydration shell (A, O-K+)
+WATER_COLS = ["wcav_n", "wcav_dip", "wnear_above_n", "wnear_below_n", "wnear_above_dip", "wnear_below_dip",
+              "wshell_n"]
 CORE = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "water_cavity"]
 PROTEIN = CORE + ["protein_rest"]
 IN_PROTEIN_TOTAL = np.array([g in PROTEIN for g in GROUPS])
@@ -249,6 +259,11 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
         raise SystemExit(f"found {len(wat_o)} water oxygens for {wat.n_residues} water molecules; "
                          f"check WATER_O ({WATER_O})")
     wat_res = wat.resindices
+    # water dipoles: mu = sum_j q_j (r_j - r_O) over each molecule (O -> H direction)
+    w_local = np.full(u.atoms.n_residues, -1, dtype=np.int64)
+    w_local[wat_o.resindices] = np.arange(len(wat_o))
+    w_of_atom = w_local[wat_res]                       # molecule index of every water atom
+    q_wat = q[wat.indices]
 
     ch1 = Cylinder(u, cfg["sf_up"], cfg["sf_low"], 1, 2.5)
     ch2 = Cylinder(u, cfg["sf_low"], cfg["asn"], 2, 15.0)
@@ -263,7 +278,9 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             by_frame.setdefault(f, []).append(k)
     cutoffs = (cutoff,) + tuple(c for c in CUTOFF_CHECK if c != cutoff)
     acc = [dict(vec=np.zeros((len(OUT), 3)), ax=np.zeros(len(OUT)), mag=np.zeros(len(OUT)),
-                perp=np.zeros(len(OUT)), tot=np.zeros(len(cutoffs)), n=0, load=0) for _ in moments]
+                perp=np.zeros(len(OUT)), tot=np.zeros(len(cutoffs)), n=0, load=0,
+                w=dict.fromkeys(("cav", "cav_cos", "ab", "be", "ab_cos", "be_cos", "shell"), 0.0))
+           for _ in moments]
     load, zpos = {}, {}
     frames = sorted(by_frame)
     it = frames
@@ -291,6 +308,12 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             cav_res = np.zeros(u.atoms.n_residues, dtype=bool)
             cav_res[wat_o.resindices[ch2.inside(opos) & ~ch1.inside(opos)]] = True
             g[wat.indices[cav_res[wat_res]]] = gidx["water_cavity"]
+            in_cav_w = cav_res[wat_o.resindices]                    # per molecule
+            rel = pos[wat.indices] - opos[w_of_atom]
+            mu = np.stack([np.bincount(w_of_atom, weights=q_wat * rel[:, c], minlength=len(wat_o))
+                           for c in range(3)], axis=1)
+            nmu = np.linalg.norm(mu, axis=1)
+            cos_ax = np.divide(mu @ ch2.axis, nmu, out=np.zeros(len(nmu)), where=nmu > 0)  # + = H's point out
         for k in by_frame[f]:
             m = moments[k]
             i = ion_index[m["ion_id"]]
@@ -305,6 +328,17 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             acc[k]["perp"] += np.sqrt(np.maximum(fm ** 2 - fa ** 2, 0.0))
             acc[k]["tot"] += tots
             acc[k]["n"] += 1
+            if len(wat_o):
+                w = acc[k]["w"]
+                dO = opos - pos[i]
+                rO = np.sqrt((dO * dO).sum(axis=1))
+                zO = dO @ ch2.axis                             # < 0: water above the ion (towards the SF)
+                ab = in_cav_w & (rO <= NEAR) & (zO < 0)
+                be = in_cav_w & (rO <= NEAR) & (zO >= 0)
+                w["cav"] += in_cav_w.sum(); w["cav_cos"] += cos_ax[in_cav_w].sum()
+                w["ab"] += ab.sum(); w["ab_cos"] += cos_ax[ab].sum()
+                w["be"] += be.sum(); w["be_cos"] += cos_ax[be].sum()
+                w["shell"] += (rO <= SHELL).sum()
             n_other = int((in_cav & (ions.indices != i)).sum())
             acc[k]["load"] += n_other
             if f == m["ref"]:
@@ -332,6 +366,12 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
                 row[f"{name}_{xyz}"] = round(float(a["vec"][o, c] / n), 4)   # mean lab-frame component
         for c, t in zip(cutoffs, a["tot"] / a["n"]):
             row[f"total_protein_c{c:g}"] = round(float(t), 4)
+        w = a["w"]
+        ratio = lambda x, y: round(float(x / y), 4) if y > 0 else np.nan
+        row.update(wcav_n=round(w["cav"] / n, 3), wcav_dip=ratio(w["cav_cos"], w["cav"]),
+                   wnear_above_n=round(w["ab"] / n, 3), wnear_below_n=round(w["be"] / n, 3),
+                   wnear_above_dip=ratio(w["ab_cos"], w["ab"]), wnear_below_dip=ratio(w["be_cos"], w["be"]),
+                   wshell_n=round(w["shell"] / n, 3))
         rows.append(row)
     return pd.DataFrame(rows)
 

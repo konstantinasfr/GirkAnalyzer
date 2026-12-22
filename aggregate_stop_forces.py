@@ -92,6 +92,8 @@ def by_load(df):
     rng = np.random.default_rng(SEED)
     cols = SOURCES + ["K_all", "rings", "total_core", "total_protein"]
     cols += [f"{c}_mag" for c in cols if f"{c}_mag" in df]
+    cols += [c for c in ("wcav_n", "wcav_dip", "wnear_above_n", "wnear_below_n", "wnear_above_dip",
+                         "wnear_below_dip", "wshell_n") if c in df]
     rows = []
     for (ch, mc, k), sub in df.dropna(subset=["load"]).groupby(["channel", "moment_class", "load"]):
         r = dict(channel=ch, moment=mc, load=int(k), n=len(sub), runs=sub.run.nunique())
