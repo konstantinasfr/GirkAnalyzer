@@ -13,7 +13,8 @@ is computed from protein.nc and split by where it comes from:
     Glu_ring      side chains of the four Glu-ring residues (Glu141 GIRK1 / Glu152 GIRK2)
     DN_ring       side chains of the four lower-ring residues (Asp173 GIRK1 / Asn184 GIRK2)
     protein_rest  all other protein atoms (backbone of the ring residues included)
-    water         water
+    water_cavity  water molecules whose oxygen is in the cavity (same test as K_cavity), each frame
+    water_other   all other water within the cutoff (kept in total, not a source of interest)
     Cl            Cl-
     other         lipids, PIP2 and anything else
     total         the sum of all of the above
@@ -65,7 +66,9 @@ ION_SEL = "resname K+ K"
 WATER_SEL = "resname WAT HOH TIP3 SOL"
 CL_SEL = "resname Cl- CL CLA Cl"
 BACKBONE = "name N CA C O H HA OXT H1 H2 H3"
-GROUPS = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "protein_rest", "water", "Cl", "other"]
+WATER_O = "name O OW OH2"
+GROUPS = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "protein_rest", "water_cavity",
+          "water_other", "Cl", "other"]
 CUTOFF_CHECK = (12.0, 16.0, 20.0, 25.0)
 
 ROOT = "/media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina"
@@ -194,7 +197,9 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
     ring_sc = lambda rs: u.select_atoms(f"protein and resid {' '.join(map(str, rs))} and not ({BACKBONE})")
     group[ring_sc(cfg["glu"]).indices] = gidx["Glu_ring"]
     group[ring_sc(cfg["asn"]).indices] = gidx["DN_ring"]
-    group[u.select_atoms(WATER_SEL).indices] = gidx["water"]
+    wat = u.select_atoms(WATER_SEL)
+    group[wat.indices] = gidx["water_other"]
+    wat_o = wat.select_atoms(WATER_O)
     group[u.select_atoms(CL_SEL).indices] = gidx["Cl"]
     group[ions.indices] = gidx["K_other"]
     res_start = np.array([r.atoms.indices[0] for r in u.residues])
@@ -202,11 +207,15 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
         raise SystemExit("atoms are not ordered by residue; residue-based cutoff needs contiguous residues")
     res_of_atom = u.atoms.resindices
     print(f"  atoms {len(u.atoms)}, total charge {q.sum():+.3f} e, K+ {len(ions)}, "
-          f"water atoms {(group == gidx['water']).sum()}, protein atoms {len(prot)}, "
+          f"water atoms {len(wat)} ({len(wat_o)} molecules), protein atoms {len(prot)}, "
           f"Glu-ring sc {(group == gidx['Glu_ring']).sum()}, lower-ring sc {(group == gidx['DN_ring']).sum()}, "
           f"other atoms {(group == gidx['other']).sum()}")
-    if (group == gidx["water"]).sum() == 0:
-        print("  WARNING: no water found in this trajectory: the water term will be zero")
+    if len(wat) == 0:
+        print("  WARNING: no water found in this trajectory: the water terms will be zero")
+    elif len(wat_o) != wat.n_residues:
+        raise SystemExit(f"found {len(wat_o)} water oxygens for {wat.n_residues} water molecules; "
+                         f"check WATER_O ({WATER_O})")
+    wat_res = wat.resindices
 
     ch1 = Cylinder(u, cfg["sf_up"], cfg["sf_low"], 1, 2.5)
     ch2 = Cylinder(u, cfg["sf_low"], cfg["asn"], 2, 15.0)
@@ -238,6 +247,11 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
         g = group.copy()
         g[ions.indices[in_cav]] = gidx["K_cavity"]
         g[ions.indices[in_sf]] = gidx["K_filter"]
+        if len(wat_o):                                  # whole water molecule by its oxygen
+            opos = pos[wat_o.indices]
+            cav_res = np.zeros(u.atoms.n_residues, dtype=bool)
+            cav_res[wat_o.resindices[ch2.inside(opos) & ~ch1.inside(opos)]] = True
+            g[wat.indices[cav_res[wat_res]]] = gidx["water_cavity"]
         for k in by_frame[f]:
             m = moments[k]
             i = ion_index[m["ion_id"]]
