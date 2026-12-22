@@ -9,7 +9,7 @@ is computed from protein.nc and split by where it comes from:
 
     K_cavity      the other K+ in the cavity (channel 2: SF bottom to Asn ring, r 15 A; not in the SF)
     K_filter      K+ in the selectivity filter (channel 1)
-    K_other       every other K+ within the cutoff
+    K_other       every other K+ within the cutoff (reported, NOT in K_all or either total)
     Glu_ring      side chains of the four Glu-ring residues (Glu141 GIRK1 / Glu152 GIRK2)
     DN_ring       side chains of the four lower-ring residues (Asp173 GIRK1 / Asn184 GIRK2)
     protein_rest  all other protein atoms (backbone of the ring residues included)
@@ -17,15 +17,15 @@ is computed from protein.nc and split by where it comes from:
     water_other   all other water within the cutoff (reported, NOT in either total)
     Cl            Cl- (reported, NOT in either total)
     other         lipids, PIP2 and anything else (reported, NOT in either total)
-    total_core    K+ (all) + Glu ring + lower ring + cavity water: the sources of interest
+    total_core    cavity K+ + filter K+ + Glu ring + lower ring + cavity water: the sources of interest
     total_protein total_core + the rest of the protein
 
     F = sum_j 332.0637 * q_K * q_j * (r_K - r_j) / |r_K - r_j|^3      (full vector, kcal/mol/A)
 
 The full vector is summed per source in every frame; from it, in that frame, the axial component
 (F . axis), the magnitude |F| and the part perpendicular to the axis are taken, then averaged over
-the frames of the moment. Columns per source S (each group above, plus K_all = all K+, rings = Glu +
-lower ring, total_core, total_protein):
+the frames of the moment. Columns per source S (each group above, plus
+K_all = cavity K+ + filter K+, rings = Glu + lower ring, total_core, total_protein):
     S        mean axial component (+ = out)
     S_mag    mean magnitude |F| (mean of per-frame magnitudes, not the magnitude of the mean)
     S_perp   mean magnitude of the component perpendicular to the pore axis
@@ -92,11 +92,11 @@ CUTOFF_CHECK = (12.0, 16.0, 20.0, 25.0)
 NEAR, SHELL = 6.0, 3.5        # water near the ion (A, O-K+), first hydration shell (A, O-K+)
 WATER_COLS = ["wcav_n", "wcav_dip", "wnear_above_n", "wnear_below_n", "wnear_above_dip", "wnear_below_dip",
               "wshell_n"]
-CORE = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "water_cavity"]
+CORE = ["K_cavity", "K_filter", "Glu_ring", "DN_ring", "water_cavity"]      # K_other: reported only
 PROTEIN = CORE + ["protein_rest"]
 IN_PROTEIN_TOTAL = np.array([g in PROTEIN for g in GROUPS])
 # reported sources: every group, plus combinations (summed as vectors in each frame)
-COMBOS = {"K_all": ["K_cavity", "K_filter", "K_other"], "rings": ["Glu_ring", "DN_ring"],
+COMBOS = {"K_all": ["K_cavity", "K_filter"], "rings": ["Glu_ring", "DN_ring"],
           "total_core": CORE, "total_protein": PROTEIN}
 OUT = GROUPS + list(COMBOS)
 MIX = np.array([[float(g == o) for g in GROUPS] if o in GROUPS else [float(g in COMBOS[o]) for g in GROUPS]
@@ -351,7 +351,7 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             continue
         row = {key: m[key] for key in ("event", "ion_id", "visit", "site", "ring", "next_site",
                                        "is_last", "stop_ns", "moment")}
-        row.update(run=run, ref_frame=m["ref"], n_frames=a["n"], frame_step=step,
+        row.update(run=run, ref_frame=m["ref"], n_frames=a["n"], frame_step=step, k_other_in_totals=0,
                    duration_ns=round(a["n"] * cfg["dt"] * step, 4),
                    load=load.get(k, np.nan), load_mean=round(a["load"] / a["n"], 3),
                    axial_pos=zpos.get(k, np.nan), direct=m.get("direct", np.nan),

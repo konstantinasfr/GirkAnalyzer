@@ -15,7 +15,7 @@ Moments (from the stops in visits.csv):
                    cavity averaged over those frames (load_mean, rounded), so the pooled value at
                    each load is a mean of per-ion means.
 Force sources: K+ (cavity, filter, other), Glu ring, Asp/Asn ring, cavity water, rest of the protein.
-    total_core     other K+ + Glu ring + Asp/Asn ring + cavity water
+    total_core     cavity + filter K+ + Glu ring + Asp/Asn ring + cavity water (K_other reported only)
     total_protein  total_core + rest of the protein
 (other water, Cl- and lipids are in the per-run tables but in neither total). kcal/mol/A, POSITIVE = pushed out of the cavity (1 kcal/mol/A = 69.5 pN).
 
@@ -68,8 +68,27 @@ def load_channel(base, label, folder="stop_forces"):
         pooled["moment_class"] = "escape"
         df = pd.concat([df, pooled], ignore_index=True)
     if "K_all" not in df:                              # older files without the combined columns
-        df["K_all"] = df[["K_cavity", "K_filter", "K_other"]].sum(axis=1)
+        df["K_all"] = df[["K_cavity", "K_filter"]].sum(axis=1)
         df["rings"] = df[["Glu_ring", "DN_ring"]].sum(axis=1)
+    elif "k_other_in_totals" not in df:
+        # files written before K_other was taken out of K_all / total_core / total_protein: the axial and
+        # x, y, z means are sums over groups, so K_other is subtracted exactly; magnitudes and perpendicular
+        # parts are not sums, so they are blanked (rerun --stop_forces_only to get them back)
+        for comp in ["", "_x", "_y", "_z"]:
+            if "K_other" + comp not in df:
+                continue
+            for c in ["K_all", "total_core", "total_protein"]:
+                if c + comp in df:
+                    df[c + comp] = df[c + comp] - df["K_other" + comp]
+        for c in [x for x in df.columns if x.startswith("total_protein_c")]:
+            df[c] = df[c] - df["K_other"]
+        for c in ["K_all", "total_core", "total_protein"]:
+            for m in ("_mag", "_perp"):
+                if c + m in df:
+                    df[c + m] = np.nan
+        print(f"{label}: older stop_forces files - K_other subtracted from K_all / total_core / total_protein "
+              f"(axial, x, y, z); their _mag and _perp blanked until --stop_forces_only is rerun")
+    df["k_other_in_totals"] = 0
     print(f"{label}: {len(files)} runs, {int((df.moment == 'depart').sum())} stops, "
           f"{int((df.moment == 'exit').sum())} exits, "
           f"{int((df.moment_class == 'escape_after_stop').sum())} escapes after a stop, "
@@ -110,7 +129,7 @@ def by_load(df):
 def plot_by_load(t, out, moment="depart_last", ylabel="Axial force at departure\n(kcal/mol/Å, + = out)",
                  xlabel="Other K⁺ in the cavity", suffix=""):
     """suffix "" = axial component, "_mag" = magnitude."""
-    parts = [("K_all", "other K⁺", "#7B3294", "-"), ("rings", "Glu + Asp/Asn rings", "#C51B7D", "-"),
+    parts = [("K_all", "cavity + filter K⁺", "#7B3294", "-"), ("rings", "Glu + Asp/Asn rings", "#C51B7D", "-"),
              ("water_cavity", "cavity water", "#4393C3", "-"), ("protein_rest", "rest of protein", "#999999", "-"),
              ("total_core", "K⁺ + rings + cavity water", "#000000", "-"),
              ("total_protein", "… + rest of protein", "#000000", "--")]
@@ -143,7 +162,7 @@ def plot_by_load(t, out, moment="depart_last", ylabel="Axial force at departure\
 
 def plot_depart_vs_mid(df, out):
     fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.0))
-    for ax, col, title in zip(axes, ("total_core", "K_all"), ("K⁺ + rings + cavity water", "From other K⁺")):
+    for ax, col, title in zip(axes, ("total_core", "K_all"), ("K⁺ + rings + cavity water", "From cavity + filter K⁺")):
         ax.axhline(0, color="#bbbbbb", lw=0.8)
         for ch, c in CHANNELS.items():
             for mom, ls in (("depart", "-"), ("mid", "--")):
