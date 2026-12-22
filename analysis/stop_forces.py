@@ -14,10 +14,11 @@ is computed from protein.nc and split by where it comes from:
     DN_ring       side chains of the four lower-ring residues (Asp173 GIRK1 / Asn184 GIRK2)
     protein_rest  all other protein atoms (backbone of the ring residues included)
     water_cavity  water molecules whose oxygen is in the cavity (same test as K_cavity), each frame
-    water_other   all other water within the cutoff (kept in total, not a source of interest)
-    Cl            Cl-
-    other         lipids, PIP2 and anything else
-    total         the sum of all of the above
+    water_other   all other water within the cutoff (reported, NOT in either total)
+    Cl            Cl- (reported, NOT in either total)
+    other         lipids, PIP2 and anything else (reported, NOT in either total)
+    total_core    K+ (all) + Glu ring + lower ring + cavity water: the sources of interest
+    total_protein total_core + the rest of the protein
 
     F_axial = sum_j 332.0637 * q_K * q_j * ((r_K - r_j) . axis) / |r_K - r_j|^3      (kcal/mol/A)
 
@@ -26,7 +27,7 @@ molecule is included whole if any of its atoms is within --cutoff of the ion, so
 are never cut in half). The axis runs from the bottom of the SF to the Asn ring, so POSITIVE = PUSHED
 OUT OF THE CAVITY (towards the helix-bundle crossing), negative = held back towards the SF.
 1 kcal/mol/A = 69.5 pN. This is the electrostatic force only (no van der Waals, no long-range PME
-part); the cutoff check columns total_c12 ... total_c25 show how much the total depends on it.
+part); the cutoff check columns total_protein_c12 ... _c25 show how much total_protein depends on it.
 
 MOMENTS (one row each)
     depart   the end of each stop: the last --window_ns before the ion left the residue
@@ -70,6 +71,9 @@ WATER_O = "name O OW OH2"
 GROUPS = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "protein_rest", "water_cavity",
           "water_other", "Cl", "other"]
 CUTOFF_CHECK = (12.0, 16.0, 20.0, 25.0)
+CORE = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "water_cavity"]
+PROTEIN = CORE + ["protein_rest"]
+IN_PROTEIN_TOTAL = np.array([g in PROTEIN for g in GROUPS])
 
 ROOT = "/media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina"
 SYSTEMS = {   # residue numbers (topology resids) as in main.py
@@ -128,7 +132,8 @@ def minimum_image(d, box):
 def axial_forces(i, pos, q, box, axis, res_start, res_of_atom, group, n_groups, cutoffs):
     """Axial Coulomb force on atom i from every residue within each cutoff.
 
-    Returns the per-group sums at the main cutoff (cutoffs[0]) and the total at each cutoff.
+    Returns the per-group sums at the main cutoff (cutoffs[0]) and, at each cutoff, the total over
+    the groups of total_protein.
     Residue-based: a residue counts whole if any of its atoms is within the cutoff.
     """
     d = minimum_image(pos - pos[i], box)              # from the ion to each atom
@@ -142,7 +147,8 @@ def axial_forces(i, pos, q, box, axis, res_start, res_of_atom, group, n_groups, 
     f[ok] = -COULOMB * q[i] * q[ok] * (d[ok] @ axis) / r[ok] ** 3
     main = cutoffs[0]
     sums = np.bincount(group, weights=np.where(r_res_atom <= main, f, 0.0), minlength=n_groups)
-    totals = [float(f[r_res_atom <= c].sum()) for c in cutoffs]
+    keep = IN_PROTEIN_TOTAL[group]
+    totals = [float(f[keep & (r_res_atom <= c)].sum()) for c in cutoffs]
     return sums, totals
 
 
@@ -278,9 +284,10 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
                    sf_count=m.get("sf_count", np.nan))
         for gname, s in zip(GROUPS, a["sums"] / a["n"]):
             row[gname] = round(float(s), 4)
-        row["total"] = round(float(a["sums"].sum() / a["n"]), 4)
+        row["total_core"] = round(sum(row[g] for g in CORE), 4)
+        row["total_protein"] = round(sum(row[g] for g in PROTEIN), 4)
         for c, t in zip(cutoffs, a["tot"] / a["n"]):
-            row[f"total_c{c:g}"] = round(float(t), 4)
+            row[f"total_protein_c{c:g}"] = round(float(t), 4)
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -320,7 +327,7 @@ def main():
     print(f"saved {f}: {len(dep)} stops, {int((df.moment == 'exit').sum())} cavity exits")
     if len(dep):
         print("  mean axial force at departure (kcal/mol/A, + = out):")
-        for g in GROUPS + ["total"]:
+        for g in GROUPS + ["total_core", "total_protein"]:
             print(f"    {g:13s} {dep[g].mean():+8.3f}")
 
 
