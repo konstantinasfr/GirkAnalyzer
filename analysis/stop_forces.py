@@ -45,8 +45,9 @@ MOMENTS (one row each)
     escape   EVERY frame from the end of the ion's last stop to leaving the cavity; for an ion that
              never stopped (direct crossing, direct = 1), every frame from leaving the SF to leaving
              the cavity. One row per ion, the mean over those frames.
-Forces are averaged over the trajectory frames of the window (all frames of protein.nc, e.g. 0.075 ns
-in GIRK1/2). `load` is the number of other K+ in the cavity at the moment itself (the last frame of
+Forces are averaged over the frames of the site-chain analysis inside the window (GIRK1/2: every 5th
+frame of protein.nc, 0.375 ns apart; GIRK2: every frame, 0.4 ns), so the two channels are compared at
+the same time resolution (--every_frame / step=1: every trajectory frame instead). `load` is the number of other K+ in the cavity at the moment itself (the last frame of
 the window; the middle frame for `mid`; the first frame for `escape`), `load_mean` its mean over the
 frames, and `sf_count` (escape rows) the load when the ion left the SF, as in Table S11. Stops of GIRK1/2 come from the stride-5 analysis, so
 stride-5 frame s is trajectory frame 5*s.
@@ -173,9 +174,15 @@ def force_vectors(i, pos, q, box, axis, res_start, res_of_atom, group, n_groups,
 
 
 # ----------------------------------------------------------------------------------------------
-def moments_for_run(events, visits, run, stride, dt, window_ns):
-    """List of moments: dict with frames (trajectory), ref frame and labels."""
-    w = max(0, int(round(window_ns / dt)))
+def moments_for_run(events, visits, run, stride, dt, window_ns, step=None):
+    """List of moments: dict with frames (trajectory), ref frame and labels.
+
+    step: trajectory frames between the frames used. Default = stride, i.e. only the frames of the
+    site-chain analysis (G12: every 5th frame, 0.375 ns; G2: every frame, 0.4 ns), so both channels
+    are averaged at the same time resolution. step=1 uses every trajectory frame.
+    """
+    step = int(step or stride)
+    w = max(0, int(round(window_ns / (dt * step)))) * step     # window length in trajectory frames
     ev = events[events.run == run]
     vi = visits[visits.run == run]
     last = vi.groupby("event").visit.max()
@@ -186,31 +193,31 @@ def moments_for_run(events, visits, run, stride, dt, window_ns):
         base = dict(event=int(v.event), ion_id=int(v.ion_id), visit=int(v.visit), site=v.site,
                     ring=v.ring, next_site=v.next_site, is_last=int(v.visit == last[v.event]),
                     stop_ns=(v.end - v.start + 1) * stride * dt)
-        out.append(dict(base, moment="depart", ref=f1, frames=list(range(max(f0, f1 - w), f1 + 1))))
-        a = max(f0, mid - w // 2)
-        out.append(dict(base, moment="mid", ref=mid, frames=list(range(a, min(f1, a + w) + 1))))
+        out.append(dict(base, moment="depart", ref=f1, frames=list(range(max(f0, f1 - w), f1 + 1, step))))
+        a = max(f0, mid - (w // step // 2) * step)
+        out.append(dict(base, moment="mid", ref=mid, frames=list(range(a, min(f1, a + w) + 1, step))))
     for e in ev.itertuples():
         f = int(e.end_2) * stride
         out.append(dict(event=int(e.event), ion_id=int(e.ion_id), visit=-1, site="", ring="",
                         next_site="", is_last=0, stop_ns=np.nan, moment="exit", ref=f,
-                        frames=list(range(max(0, f - w), f + 1))))
+                        frames=list(range(max(0, f - w), f + 1, step))))
         # escape: from the end of the last stop (or from leaving the SF, if the ion never stopped)
-        # to leaving the cavity; every trajectory frame in between
+        # to leaving the cavity; every used frame in between
         direct = e.event not in last.index
         if direct:
             a = int(e.end_1) * stride
         else:
             stop = vi[(vi.event == e.event) & (vi.visit == last[e.event])].iloc[0]
-            a = int(stop.end) * stride + 1
+            a = int(stop.end) * stride + step                # the first used frame after the stop
         a = min(a, f)
         out.append(dict(event=int(e.event), ion_id=int(e.ion_id), visit=-1, site="", ring="",
                         next_site="Exit", is_last=0, stop_ns=np.nan, moment="escape", ref=a,
-                        frames=list(range(a, f + 1)), direct=int(direct),
+                        frames=list(range(a, f + 1, step)), direct=int(direct),
                         sf_count=getattr(e, "sf_count", np.nan)))
     return out
 
 
-def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, progress=True):
+def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, progress=True, step=None):
     """One row per moment; `u` is an MDAnalysis Universe of protein.nc with prmtop charges."""
     ions = u.select_atoms(ION_SEL)
     ion_index = {int(a.resid): int(a.index) for a in ions}
@@ -245,7 +252,9 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
 
     ch1 = Cylinder(u, cfg["sf_up"], cfg["sf_low"], 1, 2.5)
     ch2 = Cylinder(u, cfg["sf_low"], cfg["asn"], 2, 15.0)
-    moments = moments_for_run(events, visits, run, cfg["stride"], cfg["dt"], window_ns)
+    step = int(step or cfg["stride"])
+    print(f"  frames used: every {step} trajectory frame(s), {cfg['dt'] * step:g} ns apart")
+    moments = moments_for_run(events, visits, run, cfg["stride"], cfg["dt"], window_ns, step)
     n_traj = len(u.trajectory)
     by_frame = {}
     for k, m in enumerate(moments):
@@ -308,7 +317,8 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             continue
         row = {key: m[key] for key in ("event", "ion_id", "visit", "site", "ring", "next_site",
                                        "is_last", "stop_ns", "moment")}
-        row.update(run=run, ref_frame=m["ref"], n_frames=a["n"], duration_ns=round(a["n"] * cfg["dt"], 4),
+        row.update(run=run, ref_frame=m["ref"], n_frames=a["n"], frame_step=step,
+                   duration_ns=round(a["n"] * cfg["dt"] * step, 4),
                    load=load.get(k, np.nan), load_mean=round(a["load"] / a["n"], 3),
                    axial_pos=zpos.get(k, np.nan), direct=m.get("direct", np.nan),
                    sf_count=m.get("sf_count", np.nan))
@@ -327,7 +337,7 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
 
 
 def run_stop_forces_for_run(u, cfg, site_chain_dir, run, out_dir, residue="residue_a5b3",
-                            window_ns=0.75, cutoff=20.0):
+                            window_ns=0.75, cutoff=20.0, step=None):
     """Entry point used by main.py and by this script's command line.
 
     u              Universe of protein.nc with prmtop charges (main.py's `u`)
@@ -343,7 +353,7 @@ def run_stop_forces_for_run(u, cfg, site_chain_dir, run, out_dir, residue="resid
     if not (events.run == run).any():
         print(f"stop_forces: run {run} has no analysed ions in {res / 'events.csv'}; nothing to do")
         return None
-    df = run_stop_forces(u, cfg, events, visits, run, window_ns, cutoff)
+    df = run_stop_forces(u, cfg, events, visits, run, window_ns, cutoff, step=step)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     f = out / f"stop_forces_RUN{run}.csv"
@@ -369,6 +379,8 @@ def main():
     p.add_argument("--traj", default=None, help="default: <traj_dir>/protein.nc as in main.py")
     p.add_argument("--window_ns", type=float, default=0.75, help="averaging window (default 0.75 ns)")
     p.add_argument("--cutoff", type=float, default=20.0, help="residue-based cutoff in A (default 20)")
+    p.add_argument("--every_frame", action="store_true",
+                   help="use every trajectory frame instead of only the site-chain frames (G12 stride 5)")
     p.add_argument("--out_dir", default=None,
                    help=f"default: {ROOT}/girk_analyser_results/<system>/RUN<run>/stop_forces")
     a = p.parse_args()
@@ -380,7 +392,8 @@ def main():
     print(f"{a.system} RUN{a.run}: {top}\n  {traj}")
     u = mda.Universe(top, traj)
     out = Path(a.out_dir or f"{ROOT}/girk_analyser_results/{a.system}/RUN{a.run}/stop_forces")
-    run_stop_forces_for_run(u, cfg, a.site_chain_dir, a.run, out, a.residue, a.window_ns, a.cutoff)
+    run_stop_forces_for_run(u, cfg, a.site_chain_dir, a.run, out, a.residue, a.window_ns, a.cutoff,
+                            step=1 if a.every_frame else None)
 
 if __name__ == "__main__":
     main()

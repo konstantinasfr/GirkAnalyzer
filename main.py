@@ -891,6 +891,7 @@ def main():
             out_dir=results_dir / "stop_forces",
             window_ns=0.75,    # averaging window at each stop
             cutoff=20.0,       # residue-based cutoff (A)
+            step=None,         # None = only the site-chain frames (G12 every 5th); 1 = every frame
         )
         raise SystemExit("--stop_forces_only: done.")
 
