@@ -882,17 +882,25 @@ def main():
         is_g12 = args.channel_type == "G12"
         sc_dir = args.stop_forces_site_chain_dir or (
             results_dir.parent / "aggregated_site_chain" / ("t3.5_d10_stride5" if is_g12 else "t3.5_d2"))
-        run_stop_forces_for_run(
-            u,
-            cfg=dict(sf_up=upper1, sf_low=lower1, glu=glu_residues, asn=asn_residues, dt=frame_duration,
-                     stride=args.stop_forces_stride or (5 if is_g12 else 1)),
-            site_chain_dir=sc_dir,
-            run=run_number,
-            out_dir=results_dir / "stop_forces",
-            window_ns=0.75,    # averaging window at each stop
-            cutoff=20.0,       # residue-based cutoff (A)
-            step=None,         # None = only the site-chain frames (G12 every 5th); 1 = every frame
-        )
+        stride = args.stop_forces_stride or (5 if is_g12 else 1)
+        cfg = dict(sf_up=upper1, sf_low=lower1, glu=glu_residues, asn=asn_residues, dt=frame_duration,
+                   stride=stride)
+        # 1) the site-chain frames only (G12 every 5th, 0.375 ns; G2 every frame, 0.4 ns): to compare
+        #    the channels  -> results_dir/stop_forces/
+        # 2) if the site-chain analysis used a stride (G12): every trajectory frame as well
+        #    -> results_dir/stop_forces_every_frame/
+        versions = [(None, "stop_forces")] + ([(1, "stop_forces_every_frame")] if stride > 1 else [])
+        for step, folder in versions:
+            print(f"\n=== stop forces, {folder} ===")
+            run_stop_forces_for_run(
+                u, cfg=cfg,
+                site_chain_dir=sc_dir,
+                run=run_number,
+                out_dir=results_dir / folder,
+                window_ns=0.75,    # averaging window at each stop
+                cutoff=20.0,       # residue-based cutoff (A)
+                step=step,         # None = only the site-chain frames; 1 = every frame
+            )
         raise SystemExit("--stop_forces_only: done.")
 
     if args.hbc_open_closed_only:

@@ -31,6 +31,9 @@ Outputs (in --out_dir):
 Every source has its axial component (column S, + = out of the cavity) and its magnitude (S_mag,
 the mean of per-frame |F|); stop_forces_by_load.csv has the mean and 95% CI of both.
 
+GIRK1/2 is read from RUN*/stop_forces (every 5th frame, matching GIRK2) unless --g12_every_frame
+(RUN*/stop_forces_every_frame); GIRK2 always from RUN*/stop_forces.
+
     python3 aggregate_stop_forces.py --g12 /path/girk_analyser_results/G12 \
         --g2 /path/girk_analyser_results/G2 --out_dir /path/girk_analyser_results/stop_forces_pooled
 """
@@ -48,10 +51,10 @@ CHANNELS = {"GIRK1/2": "#1F6FD1", "GIRK2": "#D9601F"}
 N_BOOT, SEED, MIN_N = 20000, 0, 10
 
 
-def load_channel(base, label):
-    files = sorted(glob.glob(os.path.join(base, "RUN*", "stop_forces", "stop_forces_RUN*.csv")))
+def load_channel(base, label, folder="stop_forces"):
+    files = sorted(glob.glob(os.path.join(base, "RUN*", folder, "stop_forces_RUN*.csv")))
     if not files:
-        raise SystemExit(f"no stop_forces_RUN*.csv under {base}/RUN*/stop_forces/")
+        raise SystemExit(f"no stop_forces_RUN*.csv under {base}/RUN*/{folder}/")
     df = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
     df["channel"] = label
     df["moment_class"] = np.where(df.moment == "depart", np.where(df.is_last == 1, "depart_last", "depart_other"),
@@ -159,9 +162,12 @@ def main():
     p.add_argument("--g12", required=True, help="results folder with RUN*/stop_forces (GIRK1/2)")
     p.add_argument("--g2", required=True, help="results folder with RUN*/stop_forces (GIRK2)")
     p.add_argument("--out_dir", required=True)
+    p.add_argument("--g12_every_frame", action="store_true",
+                   help="GIRK1/2 from RUN*/stop_forces_every_frame (every 0.075 ns frame) instead of "
+                        "RUN*/stop_forces (every 5th frame, 0.375 ns, matching GIRK2's 0.4 ns)")
     a = p.parse_args()
     os.makedirs(a.out_dir, exist_ok=True)
-    df = pd.concat([load_channel(a.g12, "GIRK1/2"), load_channel(a.g2, "GIRK2")], ignore_index=True)
+    df = pd.concat([load_channel(a.g12, "GIRK1/2", "stop_forces_every_frame" if a.g12_every_frame else "stop_forces"), load_channel(a.g2, "GIRK2")], ignore_index=True)
     df[df.moment_class != "escape"].to_csv(os.path.join(a.out_dir, "stop_forces_all.csv"), index=False)
     t = by_load(df)
     t.to_csv(os.path.join(a.out_dir, "stop_forces_by_load.csv"), index=False)

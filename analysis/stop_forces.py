@@ -391,7 +391,8 @@ def main():
     top, traj = a.top or f"{d}/com_4fs.prmtop", a.traj or f"{d}/protein.nc"
     print(f"{a.system} RUN{a.run}: {top}\n  {traj}")
     u = mda.Universe(top, traj)
-    out = Path(a.out_dir or f"{ROOT}/girk_analyser_results/{a.system}/RUN{a.run}/stop_forces")
+    folder = "stop_forces_every_frame" if a.every_frame else "stop_forces"
+    out = Path(a.out_dir or f"{ROOT}/girk_analyser_results/{a.system}/RUN{a.run}/{folder}")
     run_stop_forces_for_run(u, cfg, a.site_chain_dir, a.run, out, a.residue, a.window_ns, a.cutoff,
                             step=1 if a.every_frame else None)
 
