@@ -137,6 +137,8 @@ class Cylinder:
 
 
 def minimum_image(d, box):
+    if box is None or not np.all(np.asarray(box[:3]) > 0):
+        return d                                       # no box in the trajectory: plain vectors
     try:
         from MDAnalysis.lib.distances import minimize_vectors
         return minimize_vectors(d.astype(np.float32), box.astype(np.float32)).astype(np.float64)
@@ -262,6 +264,9 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             it = tqdm(frames, desc=f"RUN{run} forces", unit="frame")
         except ImportError:
             pass
+    if frames and u.trajectory[frames[0]].dimensions is None:
+        print("  note: the trajectory has no box: plain distances, no periodic images (fine for a K+ in the "
+              "cavity, at the middle of the system)")
     for f in it:
         ts = u.trajectory[f]
         ch1.update(); ch2.update()
