@@ -20,7 +20,16 @@ is computed from protein.nc and split by where it comes from:
     total_core    K+ (all) + Glu ring + lower ring + cavity water: the sources of interest
     total_protein total_core + the rest of the protein
 
-    F_axial = sum_j 332.0637 * q_K * q_j * ((r_K - r_j) . axis) / |r_K - r_j|^3      (kcal/mol/A)
+    F = sum_j 332.0637 * q_K * q_j * (r_K - r_j) / |r_K - r_j|^3      (full vector, kcal/mol/A)
+
+The full vector is summed per source in every frame; from it, in that frame, the axial component
+(F . axis), the magnitude |F| and the part perpendicular to the axis are taken, then averaged over
+the frames of the moment. Columns per source S (each group above, plus K_all = all K+, rings = Glu +
+lower ring, total_core, total_protein):
+    S        mean axial component (+ = out)
+    S_mag    mean magnitude |F| (mean of per-frame magnitudes, not the magnitude of the mean)
+    S_perp   mean magnitude of the component perpendicular to the pore axis
+    S_x, S_y, S_z   mean lab-frame components
 
 with prmtop partial charges, minimum-image vectors and a residue-based cutoff (a residue or water
 molecule is included whole if any of its atoms is within --cutoff of the ion, so neutral molecules
@@ -74,6 +83,12 @@ CUTOFF_CHECK = (12.0, 16.0, 20.0, 25.0)
 CORE = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "water_cavity"]
 PROTEIN = CORE + ["protein_rest"]
 IN_PROTEIN_TOTAL = np.array([g in PROTEIN for g in GROUPS])
+# reported sources: every group, plus combinations (summed as vectors in each frame)
+COMBOS = {"K_all": ["K_cavity", "K_filter", "K_other"], "rings": ["Glu_ring", "DN_ring"],
+          "total_core": CORE, "total_protein": PROTEIN}
+OUT = GROUPS + list(COMBOS)
+MIX = np.array([[float(g == o) for g in GROUPS] if o in GROUPS else [float(g in COMBOS[o]) for g in GROUPS]
+                for o in OUT])                       # (n_out, n_groups)
 
 ROOT = "/media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina"
 SYSTEMS = {   # residue numbers (topology resids) as in main.py
@@ -129,11 +144,11 @@ def minimum_image(d, box):
         return d - L * np.round(d / L)
 
 
-def axial_forces(i, pos, q, box, axis, res_start, res_of_atom, group, n_groups, cutoffs):
-    """Axial Coulomb force on atom i from every residue within each cutoff.
+def force_vectors(i, pos, q, box, axis, res_start, res_of_atom, group, n_groups, cutoffs):
+    """Full Coulomb force vector on atom i from every residue within each cutoff.
 
-    Returns the per-group sums at the main cutoff (cutoffs[0]) and, at each cutoff, the total over
-    the groups of total_protein.
+    Returns the per-group force vectors (n_groups, 3) at the main cutoff (cutoffs[0]) and, at each
+    cutoff, the axial component of the total over the groups of total_protein.
     Residue-based: a residue counts whole if any of its atoms is within the cutoff.
     """
     d = minimum_image(pos - pos[i], box)              # from the ion to each atom
@@ -141,15 +156,17 @@ def axial_forces(i, pos, q, box, axis, res_start, res_of_atom, group, n_groups, 
     r[i] = np.inf
     r_res = np.minimum.reduceat(r, res_start)          # closest atom of each residue
     r_res_atom = r_res[res_of_atom]
-    f = np.zeros(len(r))
+    fv = np.zeros((len(r), 3))
     ok = np.isfinite(r) & (r_res_atom <= max(cutoffs))
     # force on i from j: k q_i q_j (r_i - r_j)/r^3 = -k q_i q_j d/r^3
-    f[ok] = -COULOMB * q[i] * q[ok] * (d[ok] @ axis) / r[ok] ** 3
-    main = cutoffs[0]
-    sums = np.bincount(group, weights=np.where(r_res_atom <= main, f, 0.0), minlength=n_groups)
+    fv[ok] = (-COULOMB * q[i] * q[ok] / r[ok] ** 3)[:, None] * d[ok]
+    main = r_res_atom <= cutoffs[0]
+    vecs = np.stack([np.bincount(group, weights=np.where(main, fv[:, c], 0.0), minlength=n_groups)
+                     for c in range(3)], axis=1)
+    fa = fv @ axis
     keep = IN_PROTEIN_TOTAL[group]
-    totals = [float(f[keep & (r_res_atom <= c)].sum()) for c in cutoffs]
-    return sums, totals
+    totals = [float(fa[keep & (r_res_atom <= c)].sum()) for c in cutoffs]
+    return vecs, totals
 
 
 # ----------------------------------------------------------------------------------------------
@@ -233,7 +250,8 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
         for f in m["frames"]:
             by_frame.setdefault(f, []).append(k)
     cutoffs = (cutoff,) + tuple(c for c in CUTOFF_CHECK if c != cutoff)
-    acc = [dict(sums=np.zeros(len(GROUPS)), tot=np.zeros(len(cutoffs)), n=0, load=0) for _ in moments]
+    acc = [dict(vec=np.zeros((len(OUT), 3)), ax=np.zeros(len(OUT)), mag=np.zeros(len(OUT)),
+                perp=np.zeros(len(OUT)), tot=np.zeros(len(cutoffs)), n=0, load=0) for _ in moments]
     load, zpos = {}, {}
     frames = sorted(by_frame)
     it = frames
@@ -261,9 +279,15 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
         for k in by_frame[f]:
             m = moments[k]
             i = ion_index[m["ion_id"]]
-            sums, tots = axial_forces(i, pos, q, ts.dimensions, ch2.axis, res_start, res_of_atom,
+            vecs, tots = force_vectors(i, pos, q, ts.dimensions, ch2.axis, res_start, res_of_atom,
                                       g, len(GROUPS), cutoffs)
-            acc[k]["sums"] += sums
+            v = MIX @ vecs                              # (n_out, 3) in this frame
+            fa = v @ ch2.axis
+            fm = np.linalg.norm(v, axis=1)
+            acc[k]["vec"] += v
+            acc[k]["ax"] += fa
+            acc[k]["mag"] += fm
+            acc[k]["perp"] += np.sqrt(np.maximum(fm ** 2 - fa ** 2, 0.0))
             acc[k]["tot"] += tots
             acc[k]["n"] += 1
             n_other = int((in_cav & (ions.indices != i)).sum())
@@ -282,10 +306,14 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
                    load=load.get(k, np.nan), load_mean=round(a["load"] / a["n"], 3),
                    axial_pos=zpos.get(k, np.nan), direct=m.get("direct", np.nan),
                    sf_count=m.get("sf_count", np.nan))
-        for gname, s in zip(GROUPS, a["sums"] / a["n"]):
-            row[gname] = round(float(s), 4)
-        row["total_core"] = round(sum(row[g] for g in CORE), 4)
-        row["total_protein"] = round(sum(row[g] for g in PROTEIN), 4)
+        n = a["n"]
+        for o, name in enumerate(OUT):
+            row[name] = round(float(a["ax"][o] / n), 4)                  # axial, + = out
+        for o, name in enumerate(OUT):
+            row[f"{name}_mag"] = round(float(a["mag"][o] / n), 4)        # mean |F|
+            row[f"{name}_perp"] = round(float(a["perp"][o] / n), 4)      # mean |F perpendicular to axis|
+            for c, xyz in enumerate("xyz"):
+                row[f"{name}_{xyz}"] = round(float(a["vec"][o, c] / n), 4)   # mean lab-frame component
         for c, t in zip(cutoffs, a["tot"] / a["n"]):
             row[f"total_protein_c{c:g}"] = round(float(t), 4)
         rows.append(row)
@@ -326,9 +354,9 @@ def main():
     dep = df[df.moment == "depart"]
     print(f"saved {f}: {len(dep)} stops, {int((df.moment == 'exit').sum())} cavity exits")
     if len(dep):
-        print("  mean axial force at departure (kcal/mol/A, + = out):")
-        for g in GROUPS + ["total_core", "total_protein"]:
-            print(f"    {g:13s} {dep[g].mean():+8.3f}")
+        print("  mean force at departure (kcal/mol/A): axial (+ = out), magnitude")
+        for g in OUT:
+            print(f"    {g:13s} {dep[g].mean():+8.3f} {dep[g + '_mag'].mean():8.3f}")
 
 
 if __name__ == "__main__":

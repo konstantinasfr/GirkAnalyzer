@@ -26,6 +26,10 @@ Outputs (in --out_dir):
     stop_forces_by_load.png    departure from the last stop: K+, rings, cavity water, rest of protein, both totals
     stop_forces_depart_vs_mid.png   total_core and K+ push at departure vs mid-stop, all stops
     stop_forces_escape_by_load.png  the same sources as by_load.png, per-ion escape means (pooled)
+    stop_forces_magnitude_by_load.png, stop_forces_escape_magnitude_by_load.png
+                               the same with the force magnitude |F| instead of the axial component
+Every source has its axial component (column S, + = out of the cavity) and its magnitude (S_mag,
+the mean of per-frame |F|); stop_forces_by_load.csv has the mean and 95% CI of both.
 
     python3 aggregate_stop_forces.py --g12 /path/girk_analyser_results/G12 \
         --g2 /path/girk_analyser_results/G2 --out_dir /path/girk_analyser_results/stop_forces_pooled
@@ -60,8 +64,9 @@ def load_channel(base, label):
         pooled = df[esc].copy()
         pooled["moment_class"] = "escape"
         df = pd.concat([df, pooled], ignore_index=True)
-    df["K_all"] = df[["K_cavity", "K_filter", "K_other"]].sum(axis=1)
-    df["rings"] = df[["Glu_ring", "DN_ring"]].sum(axis=1)
+    if "K_all" not in df:                              # older files without the combined columns
+        df["K_all"] = df[["K_cavity", "K_filter", "K_other"]].sum(axis=1)
+        df["rings"] = df[["Glu_ring", "DN_ring"]].sum(axis=1)
     print(f"{label}: {len(files)} runs, {int((df.moment == 'depart').sum())} stops, "
           f"{int((df.moment == 'exit').sum())} exits, "
           f"{int((df.moment_class == 'escape_after_stop').sum())} escapes after a stop, "
@@ -83,12 +88,14 @@ def boot_ci(sub, col, rng):
 def by_load(df):
     rng = np.random.default_rng(SEED)
     cols = SOURCES + ["K_all", "rings", "total_core", "total_protein"]
+    cols += [f"{c}_mag" for c in cols if f"{c}_mag" in df]
     rows = []
     for (ch, mc, k), sub in df.dropna(subset=["load"]).groupby(["channel", "moment_class", "load"]):
         r = dict(channel=ch, moment=mc, load=int(k), n=len(sub), runs=sub.run.nunique())
         for c in cols:
             r[c] = round(sub[c].mean(), 3)
-        for c in ("total_core", "total_protein", "K_all", "rings", "water_cavity", "protein_rest"):
+        for c in [b + m for b in ("total_core", "total_protein", "K_all", "rings", "water_cavity", "protein_rest")
+                  for m in ("", "_mag") if b + m in df]:
             lo, hi = boot_ci(sub, c, rng)
             r[f"{c}_lo"], r[f"{c}_hi"] = round(lo, 3), round(hi, 3)
         rows.append(r)
@@ -96,7 +103,8 @@ def by_load(df):
 
 
 def plot_by_load(t, out, moment="depart_last", ylabel="Axial force at departure\n(kcal/mol/Å, + = out)",
-                 xlabel="Other K⁺ in the cavity"):
+                 xlabel="Other K⁺ in the cavity", suffix=""):
+    """suffix "" = axial component, "_mag" = magnitude."""
     parts = [("K_all", "other K⁺", "#7B3294", "-"), ("rings", "Glu + Asp/Asn rings", "#C51B7D", "-"),
              ("water_cavity", "cavity water", "#4393C3", "-"), ("protein_rest", "rest of protein", "#999999", "-"),
              ("total_core", "K⁺ + rings + cavity water", "#000000", "-"),
@@ -106,6 +114,9 @@ def plot_by_load(t, out, moment="depart_last", ylabel="Axial force at departure\
         s = t[(t.channel == ch) & (t.moment == moment) & (t.n >= MIN_N)].sort_values("load")
         ax.axhline(0, color="#bbbbbb", lw=0.8)
         for col, lab, c, ls in parts:
+            col += suffix
+            if col not in s:
+                continue
             lw = 2.0 if col.startswith("total") else 1.2
             ax.plot(s.load, s[col], marker="o", ls=ls, color=c, lw=lw, ms=3.5, label=lab)
             if f"{col}_lo" in s:
@@ -165,6 +176,9 @@ def main():
                 f"{ch} {df[(df.channel == ch) & (df.moment == 'depart')][c].mean():+.2f}" for ch in CHANNELS))
     plot_by_load(t, os.path.join(a.out_dir, "stop_forces_by_load.png"))
     plot_depart_vs_mid(df, os.path.join(a.out_dir, "stop_forces_depart_vs_mid.png"))
+    if "total_core_mag" in t:
+        plot_by_load(t, os.path.join(a.out_dir, "stop_forces_magnitude_by_load.png"), suffix="_mag",
+                     ylabel="Force magnitude at departure\n(kcal/mol/Å)")
     if (t.moment == "escape").any():
         print("\nEscape (end of last stop, or filter exit, to leaving the cavity), mean of per-ion means:")
         show = t[t.moment.str.startswith("escape")][["channel", "moment", "load", "n", "runs", "K_all", "rings",
@@ -177,6 +191,10 @@ def main():
         plot_by_load(t, os.path.join(a.out_dir, "stop_forces_escape_by_load.png"), moment="escape",
                      ylabel="Mean axial force during escape\n(kcal/mol/Å, + = out)",
                      xlabel="Other K⁺ in the cavity (mean over escape)")
+        if "total_core_mag" in t:
+            plot_by_load(t, os.path.join(a.out_dir, "stop_forces_escape_magnitude_by_load.png"), moment="escape",
+                         suffix="_mag", ylabel="Mean force magnitude during escape\n(kcal/mol/Å)",
+                         xlabel="Other K⁺ in the cavity (mean over escape)")
 
 
 if __name__ == "__main__":
