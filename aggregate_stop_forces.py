@@ -1,0 +1,150 @@
+"""
+aggregate_stop_forces.py
+========================
+Pools RUN*/stop_forces/stop_forces_RUN*.csv (analysis/stop_forces.py) and asks how the electrostatic
+force along the pore axis on a permeating K+ depends on the number of other K+ in the cavity.
+
+Moments (from the stops in visits.csv):
+    depart_last    the end of the ion's LAST stop (it next leaves the cavity)
+    depart_other   the end of every other stop (it next moves to another residue)
+    mid            the middle of every stop (the ion while it is held)
+    exit           the last window before the ion leaves the cavity (end_2)
+Force sources: K+ (cavity, filter, other), Glu ring, Asp/Asn ring, rest of the protein, water, Cl-,
+other; total = their sum. kcal/mol/A, POSITIVE = pushed out of the cavity (1 kcal/mol/A = 69.5 pN).
+
+Outputs (in --out_dir):
+    stop_forces_all.csv        every row of every run, with the channel
+    stop_forces_by_load.csv    per channel, moment and load: rows, runs, mean of every source, and a
+                               95% CI of the mean (20,000 bootstrap resamples of whole runs, seed 0)
+    stop_forces_by_load.png    departure from the last stop: K+ push, ring pull, water, rest, total
+    stop_forces_depart_vs_mid.png   total force and K+ push at departure vs mid-stop, all stops
+
+    python3 aggregate_stop_forces.py --g12 /path/girk_analyser_results/G12 \
+        --g2 /path/girk_analyser_results/G2 --out_dir /path/girk_analyser_results/stop_forces_pooled
+"""
+import argparse
+import glob
+import os
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+SOURCES = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "protein_rest", "water", "Cl", "other"]
+CHANNELS = {"GIRK1/2": "#1F6FD1", "GIRK2": "#D9601F"}
+N_BOOT, SEED, MIN_N = 20000, 0, 10
+
+
+def load_channel(base, label):
+    files = sorted(glob.glob(os.path.join(base, "RUN*", "stop_forces", "stop_forces_RUN*.csv")))
+    if not files:
+        raise SystemExit(f"no stop_forces_RUN*.csv under {base}/RUN*/stop_forces/")
+    df = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+    df["channel"] = label
+    df["moment_class"] = np.where(df.moment == "depart", np.where(df.is_last == 1, "depart_last", "depart_other"),
+                                  df.moment)
+    df["K_all"] = df[["K_cavity", "K_filter", "K_other"]].sum(axis=1)
+    df["rings"] = df[["Glu_ring", "DN_ring"]].sum(axis=1)
+    df["rest"] = df[["protein_rest", "Cl", "other"]].sum(axis=1)
+    print(f"{label}: {len(files)} runs, {int((df.moment == 'depart').sum())} stops, "
+          f"{int((df.moment == 'exit').sum())} exits")
+    return df
+
+
+def boot_ci(sub, col, rng):
+    """95% CI of the pooled mean of `col`, resampling whole runs."""
+    g = sub.groupby("run")[col].agg(["sum", "count"])
+    if len(g) < 2:
+        return np.nan, np.nan
+    idx = rng.integers(0, len(g), size=(N_BOOT, len(g)))
+    s, c = g["sum"].to_numpy()[idx].sum(1), g["count"].to_numpy()[idx].sum(1)
+    m = s / c
+    return np.percentile(m, 2.5), np.percentile(m, 97.5)
+
+
+def by_load(df):
+    rng = np.random.default_rng(SEED)
+    cols = SOURCES + ["K_all", "rings", "rest", "total"]
+    rows = []
+    for (ch, mc, k), sub in df.dropna(subset=["load"]).groupby(["channel", "moment_class", "load"]):
+        r = dict(channel=ch, moment=mc, load=int(k), n=len(sub), runs=sub.run.nunique())
+        for c in cols:
+            r[c] = round(sub[c].mean(), 3)
+        for c in ("total", "K_all", "rings", "water"):
+            lo, hi = boot_ci(sub, c, rng)
+            r[f"{c}_lo"], r[f"{c}_hi"] = round(lo, 3), round(hi, 3)
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
+def plot_by_load(t, out, moment="depart_last"):
+    parts = [("K_all", "other K⁺", "#7B3294"), ("rings", "Glu + Asp/Asn rings", "#C51B7D"),
+             ("water", "water", "#4393C3"), ("rest", "rest of protein, Cl⁻, lipids", "#999999"),
+             ("total", "total", "#000000")]
+    fig, axes = plt.subplots(1, 2, figsize=(8.6, 3.0), sharey=True)
+    for ax, ch in zip(axes, CHANNELS):
+        s = t[(t.channel == ch) & (t.moment == moment) & (t.n >= MIN_N)].sort_values("load")
+        ax.axhline(0, color="#bbbbbb", lw=0.8)
+        for col, lab, c in parts:
+            lw = 2.0 if col == "total" else 1.2
+            ax.plot(s.load, s[col], "o-", color=c, lw=lw, ms=3.5, label=lab)
+            if f"{col}_lo" in s:
+                ax.fill_between(s.load, s[f"{col}_lo"], s[f"{col}_hi"], color=c, alpha=0.15, lw=0)
+        for x, n in zip(s.load, s.n):
+            ax.text(x, ax.get_ylim()[0], f"n={n}", ha="center", va="bottom", fontsize=6, color="#777777")
+        ax.set_title(ch, color=CHANNELS[ch], fontsize=10)
+        ax.set_xlabel("Other K⁺ in the cavity")
+        ax.set_xticks(s.load)
+    axes[0].set_ylabel("Axial force at departure\n(kcal/mol/Å, + = out)")
+    axes[1].legend(fontsize=6.5, frameon=False, loc="upper left", bbox_to_anchor=(1.02, 1))
+    fig.tight_layout()
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+    print(f"saved {out}")
+
+
+def plot_depart_vs_mid(df, out):
+    fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.0))
+    for ax, col, title in zip(axes, ("total", "K_all"), ("Total", "From other K⁺")):
+        ax.axhline(0, color="#bbbbbb", lw=0.8)
+        for ch, c in CHANNELS.items():
+            for mom, ls in (("depart", "-"), ("mid", "--")):
+                s = df[(df.channel == ch) & (df.moment == mom)].groupby("load")[col].agg(["mean", "count"])
+                s = s[s["count"] >= MIN_N]
+                ax.plot(s.index, s["mean"], ls, marker="o", ms=3, color=c, lw=1.4,
+                        label=f"{ch}, {'end of stop' if mom == 'depart' else 'mid-stop'}")
+        ax.set_title(title, fontsize=10)
+        ax.set_xlabel("Other K⁺ in the cavity")
+    axes[0].set_ylabel("Axial force (kcal/mol/Å, + = out)")
+    axes[1].legend(fontsize=6.5, frameon=False)
+    fig.tight_layout()
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+    print(f"saved {out}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--g12", required=True, help="results folder with RUN*/stop_forces (GIRK1/2)")
+    p.add_argument("--g2", required=True, help="results folder with RUN*/stop_forces (GIRK2)")
+    p.add_argument("--out_dir", required=True)
+    a = p.parse_args()
+    os.makedirs(a.out_dir, exist_ok=True)
+    df = pd.concat([load_channel(a.g12, "GIRK1/2"), load_channel(a.g2, "GIRK2")], ignore_index=True)
+    df.to_csv(os.path.join(a.out_dir, "stop_forces_all.csv"), index=False)
+    t = by_load(df)
+    t.to_csv(os.path.join(a.out_dir, "stop_forces_by_load.csv"), index=False)
+    print("\nDeparture from the last stop, mean axial force (kcal/mol/A, + = out):")
+    show = t[t.moment == "depart_last"][["channel", "load", "n", "runs", "K_all", "rings", "water", "rest",
+                                         "total", "total_lo", "total_hi"]]
+    print(show.to_string(index=False))
+    for c in ("total_c12", "total_c16", "total_c20", "total_c25"):
+        if c in df:
+            print(f"  cutoff check, mean {c}: " + ", ".join(
+                f"{ch} {df[(df.channel == ch) & (df.moment == 'depart')][c].mean():+.2f}" for ch in CHANNELS))
+    plot_by_load(t, os.path.join(a.out_dir, "stop_forces_by_load.png"))
+    plot_depart_vs_mid(df, os.path.join(a.out_dir, "stop_forces_depart_vs_mid.png"))
+
+
+if __name__ == "__main__":
+    main()

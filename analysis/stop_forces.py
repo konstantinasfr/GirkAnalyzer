@@ -1,0 +1,294 @@
+"""
+stop_forces.py
+==============
+Electrostatic force that pushes a permeating K+ off its stop and out of the cavity.
+
+For every stop of every analysed permeating K+ (visits.csv of the site-chain analysis: nearest
+Glu/Asp/Asn within 3.5 A for >= 2 analysed frames), the Coulomb force on the ion along the pore axis
+is computed from protein.nc and split by where it comes from:
+
+    K_cavity      the other K+ in the cavity (channel 2: SF bottom to Asn ring, r 15 A; not in the SF)
+    K_filter      K+ in the selectivity filter (channel 1)
+    K_other       every other K+ within the cutoff
+    Glu_ring      side chains of the four Glu-ring residues (Glu141 GIRK1 / Glu152 GIRK2)
+    DN_ring       side chains of the four lower-ring residues (Asp173 GIRK1 / Asn184 GIRK2)
+    protein_rest  all other protein atoms (backbone of the ring residues included)
+    water         water
+    Cl            Cl-
+    other         lipids, PIP2 and anything else
+    total         the sum of all of the above
+
+    F_axial = sum_j 332.0637 * q_K * q_j * ((r_K - r_j) . axis) / |r_K - r_j|^3      (kcal/mol/A)
+
+with prmtop partial charges, minimum-image vectors and a residue-based cutoff (a residue or water
+molecule is included whole if any of its atoms is within --cutoff of the ion, so neutral molecules
+are never cut in half). The axis runs from the bottom of the SF to the Asn ring, so POSITIVE = PUSHED
+OUT OF THE CAVITY (towards the helix-bundle crossing), negative = held back towards the SF.
+1 kcal/mol/A = 69.5 pN. This is the electrostatic force only (no van der Waals, no long-range PME
+part); the cutoff check columns total_c12 ... total_c25 show how much the total depends on it.
+
+MOMENTS (one row each)
+    depart   the end of each stop: the last --window_ns before the ion left the residue
+    mid      the middle of each stop, same window length (reference: the ion while it is held)
+    exit     the last --window_ns before the ion left the cavity (end_2)
+Forces are averaged over the trajectory frames of the window (all frames of protein.nc, e.g. 0.075 ns
+in GIRK1/2), and `load` is the number of other K+ in the cavity at the moment itself (the last frame
+of the window; the middle frame for `mid`). Stops of GIRK1/2 come from the stride-5 analysis, so
+stride-5 frame s is trajectory frame 5*s.
+
+Only the ions of the site-chain analysis are used (events.csv / visits.csv of <residue>: ions that
+entered the cavity after equilibration), the same as in Figs. 6-7 and Tables S6-S11.
+
+USAGE (one run at a time, on the machine with the trajectories)
+    python3 analysis/stop_forces.py --system G12 --run 3 \
+        --site_chain_dir /path/girk_analyser_results/G12/aggregated_site_chain/t3.5_d10_stride5
+    python3 analysis/stop_forces.py --system G2 --run 0 \
+        --site_chain_dir /path/girk_analyser_results/G2/aggregated_site_chain/t3.5_d2
+Default --top/--traj are the paths main.py uses (jaguar/GIRK12_WT/RUN<n> or GIRK2_WT/RUN<n>,
+com_4fs.prmtop + protein.nc). Output: <results>/<system>/RUN<n>/stop_forces/stop_forces_RUN<n>.csv.
+Pool the runs with aggregate_stop_forces.py.
+"""
+import argparse
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+COULOMB = 332.0637                 # kcal*A/(mol*e^2)
+ION_SEL = "resname K+ K"
+WATER_SEL = "resname WAT HOH TIP3 SOL"
+CL_SEL = "resname Cl- CL CLA Cl"
+BACKBONE = "name N CA C O H HA OXT H1 H2 H3"
+GROUPS = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "protein_rest", "water", "Cl", "other"]
+CUTOFF_CHECK = (12.0, 16.0, 20.0, 25.0)
+
+ROOT = "/media/ziyue/328bfc27-c1a6-4fce-9199-95c389ecd48d/Konstantina"
+SYSTEMS = {   # residue numbers (topology resids) as in main.py
+    "G12": dict(sf_up=[106, 431, 755, 1080], sf_low=[101, 426, 750, 1075],
+                glu=[99, 424, 748, 1073], asn=[131, 456, 780, 1105],
+                dt=0.075, stride=5, traj_dir=f"{ROOT}/jaguar/GIRK12_WT/RUN{{run}}"),
+    "G2": dict(sf_up=[105, 433, 761, 1089], sf_low=[100, 428, 756, 1084],
+               glu=[98, 426, 754, 1082], asn=[130, 458, 786, 1114],
+               dt=0.4, stride=1, traj_dir=f"{ROOT}/jaguar/GIRK2_WT/RUN{{run}}"),
+}
+
+
+# ----------------------------------------------------------------------------------------------
+# geometry (same definitions as analysis/channels.py, used by the site-chain analysis)
+# ----------------------------------------------------------------------------------------------
+def _ca(u, resids):
+    """The CA atom of each residue, as Channel._ca_atoms."""
+    return u.atoms[[u.select_atoms(f"resid {r} and name CA")[0].index for r in resids]]
+
+
+class Cylinder:
+    """Channel(u, upper, lower, num, radius) of analysis/channels.py, vectorised."""
+
+    def __init__(self, u, upper, lower, num, radius):
+        self.up, self.low = _ca(u, upper), _ca(u, lower)
+        self.num, self.radius = num, radius
+
+    def update(self):
+        a, b = self.up.center_of_mass().copy(), self.low.center_of_mass().copy()
+        if self.num == 2:
+            a[2] -= 3
+            b[2] -= 3
+        elif self.num == 1:
+            b[2] -= 3
+        v = b - a
+        self.length = np.linalg.norm(v)
+        self.axis = v / self.length                   # upper -> lower: out of the SF, towards the HBC
+        self.center = (a + b) / 2
+
+    def inside(self, pos):
+        rel = pos - self.center
+        ax = rel @ self.axis
+        rad = np.linalg.norm(rel - ax[:, None] * self.axis, axis=1)
+        return (rad <= self.radius) & (np.abs(ax) <= self.length / 2)
+
+
+def minimum_image(d, box):
+    try:
+        from MDAnalysis.lib.distances import minimize_vectors
+        return minimize_vectors(d.astype(np.float32), box.astype(np.float32)).astype(np.float64)
+    except Exception:                                  # orthorhombic fallback
+        L = np.asarray(box[:3], dtype=np.float64)
+        return d - L * np.round(d / L)
+
+
+def axial_forces(i, pos, q, box, axis, res_start, res_of_atom, group, n_groups, cutoffs):
+    """Axial Coulomb force on atom i from every residue within each cutoff.
+
+    Returns the per-group sums at the main cutoff (cutoffs[0]) and the total at each cutoff.
+    Residue-based: a residue counts whole if any of its atoms is within the cutoff.
+    """
+    d = minimum_image(pos - pos[i], box)              # from the ion to each atom
+    r = np.sqrt((d * d).sum(axis=1))
+    r[i] = np.inf
+    r_res = np.minimum.reduceat(r, res_start)          # closest atom of each residue
+    r_res_atom = r_res[res_of_atom]
+    f = np.zeros(len(r))
+    ok = np.isfinite(r) & (r_res_atom <= max(cutoffs))
+    # force on i from j: k q_i q_j (r_i - r_j)/r^3 = -k q_i q_j d/r^3
+    f[ok] = -COULOMB * q[i] * q[ok] * (d[ok] @ axis) / r[ok] ** 3
+    main = cutoffs[0]
+    sums = np.bincount(group, weights=np.where(r_res_atom <= main, f, 0.0), minlength=n_groups)
+    totals = [float(f[r_res_atom <= c].sum()) for c in cutoffs]
+    return sums, totals
+
+
+# ----------------------------------------------------------------------------------------------
+def moments_for_run(events, visits, run, stride, dt, window_ns):
+    """List of moments: dict with frames (trajectory), ref frame and labels."""
+    w = max(0, int(round(window_ns / dt)))
+    ev = events[events.run == run]
+    vi = visits[visits.run == run]
+    last = vi.groupby("event").visit.max()
+    out = []
+    for v in vi.itertuples():
+        f0, f1 = int(v.start) * stride, int(v.end) * stride
+        mid = int(round((v.start + v.end) / 2)) * stride
+        base = dict(event=int(v.event), ion_id=int(v.ion_id), visit=int(v.visit), site=v.site,
+                    ring=v.ring, next_site=v.next_site, is_last=int(v.visit == last[v.event]),
+                    stop_ns=(v.end - v.start + 1) * stride * dt)
+        out.append(dict(base, moment="depart", ref=f1, frames=list(range(max(f0, f1 - w), f1 + 1))))
+        a = max(f0, mid - w // 2)
+        out.append(dict(base, moment="mid", ref=mid, frames=list(range(a, min(f1, a + w) + 1))))
+    for e in ev.itertuples():
+        f = int(e.end_2) * stride
+        out.append(dict(event=int(e.event), ion_id=int(e.ion_id), visit=-1, site="", ring="",
+                        next_site="", is_last=0, stop_ns=np.nan, moment="exit", ref=f,
+                        frames=list(range(max(0, f - w), f + 1))))
+    return out
+
+
+def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, progress=True):
+    """One row per moment; `u` is an MDAnalysis Universe of protein.nc with prmtop charges."""
+    ions = u.select_atoms(ION_SEL)
+    ion_index = {int(a.resid): int(a.index) for a in ions}
+    q = u.atoms.charges.astype(np.float64)
+    # static groups
+    gidx = {g: k for k, g in enumerate(GROUPS)}
+    group = np.full(len(u.atoms), gidx["other"], dtype=np.int64)
+    prot = u.select_atoms("protein")
+    group[prot.indices] = gidx["protein_rest"]
+    ring_sc = lambda rs: u.select_atoms(f"protein and resid {' '.join(map(str, rs))} and not ({BACKBONE})")
+    group[ring_sc(cfg["glu"]).indices] = gidx["Glu_ring"]
+    group[ring_sc(cfg["asn"]).indices] = gidx["DN_ring"]
+    group[u.select_atoms(WATER_SEL).indices] = gidx["water"]
+    group[u.select_atoms(CL_SEL).indices] = gidx["Cl"]
+    group[ions.indices] = gidx["K_other"]
+    res_start = np.array([r.atoms.indices[0] for r in u.residues])
+    if np.any(np.diff(res_start) <= 0) or res_start[0] != 0:
+        raise SystemExit("atoms are not ordered by residue; residue-based cutoff needs contiguous residues")
+    res_of_atom = u.atoms.resindices
+    print(f"  atoms {len(u.atoms)}, total charge {q.sum():+.3f} e, K+ {len(ions)}, "
+          f"water atoms {(group == gidx['water']).sum()}, protein atoms {len(prot)}, "
+          f"Glu-ring sc {(group == gidx['Glu_ring']).sum()}, lower-ring sc {(group == gidx['DN_ring']).sum()}, "
+          f"other atoms {(group == gidx['other']).sum()}")
+    if (group == gidx["water"]).sum() == 0:
+        print("  WARNING: no water found in this trajectory: the water term will be zero")
+
+    ch1 = Cylinder(u, cfg["sf_up"], cfg["sf_low"], 1, 2.5)
+    ch2 = Cylinder(u, cfg["sf_low"], cfg["asn"], 2, 15.0)
+    moments = moments_for_run(events, visits, run, cfg["stride"], cfg["dt"], window_ns)
+    n_traj = len(u.trajectory)
+    by_frame = {}
+    for k, m in enumerate(moments):
+        m["frames"] = [f for f in m["frames"] if 0 <= f < n_traj]
+        for f in m["frames"]:
+            by_frame.setdefault(f, []).append(k)
+    cutoffs = (cutoff,) + tuple(c for c in CUTOFF_CHECK if c != cutoff)
+    acc = [dict(sums=np.zeros(len(GROUPS)), tot=np.zeros(len(cutoffs)), n=0) for _ in moments]
+    load, zpos = {}, {}
+    frames = sorted(by_frame)
+    it = frames
+    if progress:
+        try:
+            from tqdm import tqdm
+            it = tqdm(frames, desc=f"RUN{run} forces", unit="frame")
+        except ImportError:
+            pass
+    for f in it:
+        ts = u.trajectory[f]
+        ch1.update(); ch2.update()
+        pos = u.atoms.positions.astype(np.float64)
+        ipos = pos[ions.indices]
+        in_sf = ch1.inside(ipos)
+        in_cav = ch2.inside(ipos) & ~in_sf
+        g = group.copy()
+        g[ions.indices[in_cav]] = gidx["K_cavity"]
+        g[ions.indices[in_sf]] = gidx["K_filter"]
+        for k in by_frame[f]:
+            m = moments[k]
+            i = ion_index[m["ion_id"]]
+            sums, tots = axial_forces(i, pos, q, ts.dimensions, ch2.axis, res_start, res_of_atom,
+                                      g, len(GROUPS), cutoffs)
+            acc[k]["sums"] += sums
+            acc[k]["tot"] += tots
+            acc[k]["n"] += 1
+            if f == m["ref"]:
+                me = ions.indices == i
+                load[k] = int((in_cav & ~me).sum())
+                zpos[k] = float((pos[i] - ch2.center) @ ch2.axis)
+    rows = []
+    for k, m in enumerate(moments):
+        a = acc[k]
+        if a["n"] == 0:
+            continue
+        row = {key: m[key] for key in ("event", "ion_id", "visit", "site", "ring", "next_site",
+                                       "is_last", "stop_ns", "moment")}
+        row.update(run=run, ref_frame=m["ref"], n_frames=a["n"], load=load.get(k, np.nan),
+                   axial_pos=zpos.get(k, np.nan))
+        for gname, s in zip(GROUPS, a["sums"] / a["n"]):
+            row[gname] = round(float(s), 4)
+        row["total"] = round(float(a["sums"].sum() / a["n"]), 4)
+        for c, t in zip(cutoffs, a["tot"] / a["n"]):
+            row[f"total_c{c:g}"] = round(float(t), 4)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--system", required=True, choices=sorted(SYSTEMS))
+    p.add_argument("--run", type=int, required=True)
+    p.add_argument("--site_chain_dir", required=True,
+                   help="aggregated_site_chain/<settings> folder (G12: the _stride5 one)")
+    p.add_argument("--residue", default="residue_a5b3")
+    p.add_argument("--top", default=None, help="default: <traj_dir>/com_4fs.prmtop as in main.py")
+    p.add_argument("--traj", default=None, help="default: <traj_dir>/protein.nc as in main.py")
+    p.add_argument("--window_ns", type=float, default=0.75, help="averaging window (default 0.75 ns)")
+    p.add_argument("--cutoff", type=float, default=20.0, help="residue-based cutoff in A (default 20)")
+    p.add_argument("--out_dir", default=None,
+                   help=f"default: {ROOT}/girk_analyser_results/<system>/RUN<run>/stop_forces")
+    a = p.parse_args()
+    import MDAnalysis as mda
+
+    cfg = SYSTEMS[a.system]
+    d = cfg["traj_dir"].format(run=a.run)
+    top, traj = a.top or f"{d}/com_4fs.prmtop", a.traj or f"{d}/protein.nc"
+    res = Path(a.site_chain_dir) / a.residue
+    events = pd.read_csv(res / "events.csv")
+    visits = pd.read_csv(res / "visits.csv").merge(events[["run", "event"]], on=["run", "event"])
+    if not (events.run == a.run).any():
+        sys.exit(f"run {a.run} has no analysed ions in {res / 'events.csv'}")
+    print(f"{a.system} RUN{a.run}: {top}\n  {traj}")
+    u = mda.Universe(top, traj)
+    df = run_stop_forces(u, cfg, events, visits, a.run, a.window_ns, a.cutoff)
+    out = Path(a.out_dir or f"{ROOT}/girk_analyser_results/{a.system}/RUN{a.run}/stop_forces")
+    out.mkdir(parents=True, exist_ok=True)
+    f = out / f"stop_forces_RUN{a.run}.csv"
+    df.to_csv(f, index=False)
+    dep = df[df.moment == "depart"]
+    print(f"saved {f}: {len(dep)} stops, {int((df.moment == 'exit').sum())} cavity exits")
+    if len(dep):
+        print("  mean axial force at departure (kcal/mol/A, + = out):")
+        for g in GROUPS + ["total"]:
+            print(f"    {g:13s} {dep[g].mean():+8.3f}")
+
+
+if __name__ == "__main__":
+    main()
