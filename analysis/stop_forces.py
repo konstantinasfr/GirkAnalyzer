@@ -31,9 +31,13 @@ MOMENTS (one row each)
     depart   the end of each stop: the last --window_ns before the ion left the residue
     mid      the middle of each stop, same window length (reference: the ion while it is held)
     exit     the last --window_ns before the ion left the cavity (end_2)
+    escape   EVERY frame from the end of the ion's last stop to leaving the cavity; for an ion that
+             never stopped (direct crossing, direct = 1), every frame from leaving the SF to leaving
+             the cavity. One row per ion, the mean over those frames.
 Forces are averaged over the trajectory frames of the window (all frames of protein.nc, e.g. 0.075 ns
-in GIRK1/2), and `load` is the number of other K+ in the cavity at the moment itself (the last frame
-of the window; the middle frame for `mid`). Stops of GIRK1/2 come from the stride-5 analysis, so
+in GIRK1/2). `load` is the number of other K+ in the cavity at the moment itself (the last frame of
+the window; the middle frame for `mid`; the first frame for `escape`), `load_mean` its mean over the
+frames, and `sf_count` (escape rows) the load when the ion left the SF, as in Table S11. Stops of GIRK1/2 come from the stride-5 analysis, so
 stride-5 frame s is trajectory frame 5*s.
 
 Only the ions of the site-chain analysis are used (events.csv / visits.csv of <residue>: ions that
@@ -161,6 +165,19 @@ def moments_for_run(events, visits, run, stride, dt, window_ns):
         out.append(dict(event=int(e.event), ion_id=int(e.ion_id), visit=-1, site="", ring="",
                         next_site="", is_last=0, stop_ns=np.nan, moment="exit", ref=f,
                         frames=list(range(max(0, f - w), f + 1))))
+        # escape: from the end of the last stop (or from leaving the SF, if the ion never stopped)
+        # to leaving the cavity; every trajectory frame in between
+        direct = e.event not in last.index
+        if direct:
+            a = int(e.end_1) * stride
+        else:
+            stop = vi[(vi.event == e.event) & (vi.visit == last[e.event])].iloc[0]
+            a = int(stop.end) * stride + 1
+        a = min(a, f)
+        out.append(dict(event=int(e.event), ion_id=int(e.ion_id), visit=-1, site="", ring="",
+                        next_site="Exit", is_last=0, stop_ns=np.nan, moment="escape", ref=a,
+                        frames=list(range(a, f + 1)), direct=int(direct),
+                        sf_count=getattr(e, "sf_count", np.nan)))
     return out
 
 
@@ -201,7 +218,7 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
         for f in m["frames"]:
             by_frame.setdefault(f, []).append(k)
     cutoffs = (cutoff,) + tuple(c for c in CUTOFF_CHECK if c != cutoff)
-    acc = [dict(sums=np.zeros(len(GROUPS)), tot=np.zeros(len(cutoffs)), n=0) for _ in moments]
+    acc = [dict(sums=np.zeros(len(GROUPS)), tot=np.zeros(len(cutoffs)), n=0, load=0) for _ in moments]
     load, zpos = {}, {}
     frames = sorted(by_frame)
     it = frames
@@ -229,9 +246,10 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             acc[k]["sums"] += sums
             acc[k]["tot"] += tots
             acc[k]["n"] += 1
+            n_other = int((in_cav & (ions.indices != i)).sum())
+            acc[k]["load"] += n_other
             if f == m["ref"]:
-                me = ions.indices == i
-                load[k] = int((in_cav & ~me).sum())
+                load[k] = n_other
                 zpos[k] = float((pos[i] - ch2.center) @ ch2.axis)
     rows = []
     for k, m in enumerate(moments):
@@ -240,8 +258,10 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             continue
         row = {key: m[key] for key in ("event", "ion_id", "visit", "site", "ring", "next_site",
                                        "is_last", "stop_ns", "moment")}
-        row.update(run=run, ref_frame=m["ref"], n_frames=a["n"], load=load.get(k, np.nan),
-                   axial_pos=zpos.get(k, np.nan))
+        row.update(run=run, ref_frame=m["ref"], n_frames=a["n"], duration_ns=round(a["n"] * cfg["dt"], 4),
+                   load=load.get(k, np.nan), load_mean=round(a["load"] / a["n"], 3),
+                   axial_pos=zpos.get(k, np.nan), direct=m.get("direct", np.nan),
+                   sf_count=m.get("sf_count", np.nan))
         for gname, s in zip(GROUPS, a["sums"] / a["n"]):
             row[gname] = round(float(s), 4)
         row["total"] = round(float(a["sums"].sum() / a["n"]), 4)

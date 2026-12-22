@@ -9,6 +9,11 @@ Moments (from the stops in visits.csv):
     depart_other   the end of every other stop (it next moves to another residue)
     mid            the middle of every stop (the ion while it is held)
     exit           the last window before the ion leaves the cavity (end_2)
+    escape         ONE mean per permeating ion over every frame from the end of its last stop to end_2
+                   (escape_after_stop), or, for ions that never stopped, from end_1 to end_2
+                   (escape_direct); "escape" pools both. Grouped by the number of other K+ in the
+                   cavity averaged over those frames (load_mean, rounded), so the pooled value at
+                   each load is a mean of per-ion means.
 Force sources: K+ (cavity, filter, other), Glu ring, Asp/Asn ring, rest of the protein, water, Cl-,
 other; total = their sum. kcal/mol/A, POSITIVE = pushed out of the cavity (1 kcal/mol/A = 69.5 pN).
 
@@ -18,6 +23,7 @@ Outputs (in --out_dir):
                                95% CI of the mean (20,000 bootstrap resamples of whole runs, seed 0)
     stop_forces_by_load.png    departure from the last stop: K+ push, ring pull, water, rest, total
     stop_forces_depart_vs_mid.png   total force and K+ push at departure vs mid-stop, all stops
+    stop_forces_escape_by_load.png  the same sources as by_load.png, per-ion escape means (pooled)
 
     python3 aggregate_stop_forces.py --g12 /path/girk_analyser_results/G12 \
         --g2 /path/girk_analyser_results/G2 --out_dir /path/girk_analyser_results/stop_forces_pooled
@@ -43,11 +49,21 @@ def load_channel(base, label):
     df["channel"] = label
     df["moment_class"] = np.where(df.moment == "depart", np.where(df.is_last == 1, "depart_last", "depart_other"),
                                   df.moment)
+    esc = df.moment == "escape"
+    if esc.any():
+        df.loc[esc, "moment_class"] = np.where(df.loc[esc, "direct"] == 1, "escape_direct", "escape_after_stop")
+        # the load an escaping ion felt: other K+ in the cavity averaged over its escape frames
+        df.loc[esc, "load"] = df.loc[esc, "load_mean"].round()
+        pooled = df[esc].copy()
+        pooled["moment_class"] = "escape"
+        df = pd.concat([df, pooled], ignore_index=True)
     df["K_all"] = df[["K_cavity", "K_filter", "K_other"]].sum(axis=1)
     df["rings"] = df[["Glu_ring", "DN_ring"]].sum(axis=1)
     df["rest"] = df[["protein_rest", "Cl", "other"]].sum(axis=1)
     print(f"{label}: {len(files)} runs, {int((df.moment == 'depart').sum())} stops, "
-          f"{int((df.moment == 'exit').sum())} exits")
+          f"{int((df.moment == 'exit').sum())} exits, "
+          f"{int((df.moment_class == 'escape_after_stop').sum())} escapes after a stop, "
+          f"{int((df.moment_class == 'escape_direct').sum())} direct escapes")
     return df
 
 
@@ -77,7 +93,8 @@ def by_load(df):
     return pd.DataFrame(rows)
 
 
-def plot_by_load(t, out, moment="depart_last"):
+def plot_by_load(t, out, moment="depart_last", ylabel="Axial force at departure\n(kcal/mol/Å, + = out)",
+                 xlabel="Other K⁺ in the cavity"):
     parts = [("K_all", "other K⁺", "#7B3294"), ("rings", "Glu + Asp/Asn rings", "#C51B7D"),
              ("water", "water", "#4393C3"), ("rest", "rest of protein, Cl⁻, lipids", "#999999"),
              ("total", "total", "#000000")]
@@ -93,9 +110,9 @@ def plot_by_load(t, out, moment="depart_last"):
         for x, n in zip(s.load, s.n):
             ax.text(x, ax.get_ylim()[0], f"n={n}", ha="center", va="bottom", fontsize=6, color="#777777")
         ax.set_title(ch, color=CHANNELS[ch], fontsize=10)
-        ax.set_xlabel("Other K⁺ in the cavity")
+        ax.set_xlabel(xlabel)
         ax.set_xticks(s.load)
-    axes[0].set_ylabel("Axial force at departure\n(kcal/mol/Å, + = out)")
+    axes[0].set_ylabel(ylabel)
     axes[1].legend(fontsize=6.5, frameon=False, loc="upper left", bbox_to_anchor=(1.02, 1))
     fig.tight_layout()
     fig.savefig(out, dpi=300)
@@ -131,7 +148,7 @@ def main():
     a = p.parse_args()
     os.makedirs(a.out_dir, exist_ok=True)
     df = pd.concat([load_channel(a.g12, "GIRK1/2"), load_channel(a.g2, "GIRK2")], ignore_index=True)
-    df.to_csv(os.path.join(a.out_dir, "stop_forces_all.csv"), index=False)
+    df[df.moment_class != "escape"].to_csv(os.path.join(a.out_dir, "stop_forces_all.csv"), index=False)
     t = by_load(df)
     t.to_csv(os.path.join(a.out_dir, "stop_forces_by_load.csv"), index=False)
     print("\nDeparture from the last stop, mean axial force (kcal/mol/A, + = out):")
@@ -144,6 +161,17 @@ def main():
                 f"{ch} {df[(df.channel == ch) & (df.moment == 'depart')][c].mean():+.2f}" for ch in CHANNELS))
     plot_by_load(t, os.path.join(a.out_dir, "stop_forces_by_load.png"))
     plot_depart_vs_mid(df, os.path.join(a.out_dir, "stop_forces_depart_vs_mid.png"))
+    if (t.moment == "escape").any():
+        print("\nEscape (end of last stop, or filter exit, to leaving the cavity), mean of per-ion means:")
+        show = t[t.moment.str.startswith("escape")][["channel", "moment", "load", "n", "runs", "K_all", "rings",
+                                                     "water", "rest", "total", "total_lo", "total_hi"]]
+        print(show.to_string(index=False))
+        e = df[df.moment_class == "escape"]
+        print("  escape duration (ns), median: " + ", ".join(
+            f"{ch} {e[e.channel == ch].duration_ns.median():.2f}" for ch in CHANNELS))
+        plot_by_load(t, os.path.join(a.out_dir, "stop_forces_escape_by_load.png"), moment="escape",
+                     ylabel="Mean axial force during escape\n(kcal/mol/Å, + = out)",
+                     xlabel="Other K⁺ in the cavity (mean over escape)")
 
 
 if __name__ == "__main__":
