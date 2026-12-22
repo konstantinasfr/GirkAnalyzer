@@ -169,6 +169,9 @@ def main():
     p.add_argument("--g12_every_frame", action="store_true",
                    help="GIRK1/2 from RUN*/stop_forces_every_frame (every 0.075 ns frame) instead of "
                         "RUN*/stop_forces (every 5th frame, 0.375 ns, matching GIRK2's 0.4 ns)")
+    p.add_argument("--hbond", action="store_true",
+                   help="also test the Asn184-Glu152 side chain - side chain H-bond against the forces, from "
+                        "RUN*/hbond_by_cavity_ions/ASN184_*_GLU152_*/per_frame.csv (analysis/stop_forces_hbond.py)")
     a = p.parse_args()
     if not (a.g12 or a.g2):
         p.error("give --g12, --g2 or both")
@@ -213,6 +216,10 @@ def main():
                          suffix="_mag", ylabel="Mean force magnitude during escape\n(kcal/mol/Å)",
                          xlabel="Other K⁺ in the cavity (mean over escape)")
 
+    if a.hbond:
+        from analysis.stop_forces_hbond import run_hbond_tests
+        bases = {lab: b for lab, b in (("GIRK1/2", a.g12), ("GIRK2", a.g2)) if b}
+        run_hbond_tests(df, bases, a.out_dir)
 
 if __name__ == "__main__":
     main()
