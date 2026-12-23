@@ -37,6 +37,12 @@ TABLES (in --out_dir)
                                     (as in S05b) and for all / exit / not-exit trips. Glu_ring, DN_ring,
                                     K_cavity, K_filter, K_all (= cavity + filter), sum_rings_K (= Glu_ring +
                                     DN_ring + K_cavity + K_filter), axial_pos, radial_pos, n_above; mean, lo, hi
+    S15_trips_from_lower_ring.csv   trips leaving a lower-ring stop (Asn184, or Asp173 / Asn184), per residue and for
+                                    the whole ring, by load at the last frame of the stop: trips, where they end
+                                    (exit / lower-ring stop / Glu stop / other) and % exit with its CI
+    S15b_forces_lower_ring_stop_vs_after.csv  the same trips: forces at the last frame of the stop, at the first
+                                    frame after it, and the difference (same trip), by residue, load and
+                                    all / exit / not-exit trips; same columns as S14
 Tables written elsewhere that the story also uses:
     stop_forces_by_load.csv (escape / depart_last rows: cavity, filter and total K+ push by load),
     stop_forces_move_vs_escape.csv (share of trips reaching the exit-level push), stop_forces_launch_matched.csv
@@ -426,6 +432,88 @@ def s14_glu_vs_lower(T, pf, c, n_boot, out):
     pd.DataFrame(rows).to_csv(os.path.join(out, "S14_forces_glu_vs_lower_ring.csv"), index=False)
 
 
+def lower_trips(fr, vi, c):
+    """One row per trip leaving a lower-ring stop: residue, load at the last frame of the stop, destination."""
+    F = {k: g.set_index("frame") for k, g in fr.groupby(["run", "event"])}
+    rows = []
+    for k, st in vi.groupby(["run", "event"]):
+        st = st.reset_index(drop=True); x = F.get(k)
+        if x is None:
+            continue
+        for n, v in st.iterrows():
+            res = res_of(v.site)
+            if res not in c["lower"]:
+                continue
+            nxt = st.iloc[n + 1] if n + 1 < len(st) else None
+            dest = "Exit" if nxt is None else res_of(nxt.site)
+            cls = ("exit" if dest == "Exit" else "lower-ring stop" if dest in c["lower"] else
+                   "Glu stop" if dest in c["glu"] else "other")
+            rows.append(dict(run=k[0], event=k[1], residue=res, stop_end=int(v.end),
+                             load=int(x.loc[v.end, "load"]) if v.end in x.index else np.nan,
+                             dest=dest, dest_class=cls, out=int(cls == "exit")))
+    return pd.DataFrame(rows).dropna(subset=["load"]).astype({"load": int})
+
+
+def boot_means(y, keys, n_boot, seed=0):
+    """Mean of each column in keys with a 95% CI from whole-run resamples (run sums x multinomial weights)."""
+    g = y.groupby("run")[keys]
+    S, N = g.sum().to_numpy(float), g.count().to_numpy(float)
+    est = S.sum(0) / N.sum(0)
+    if len(S) < 2:
+        return {k: (e, np.nan, np.nan) for k, e in zip(keys, est)}
+    W = np.random.default_rng(seed).multinomial(len(S), np.ones(len(S)) / len(S), size=n_boot).astype(float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        B = (W @ S) / (W @ N)
+    lo, hi = np.nanpercentile(B, [2.5, 97.5], axis=0)
+    return {k: (e, l, h) for k, e, l, h in zip(keys, est, lo, hi)}
+
+
+def s15_lower_ring(fr, vi, pf, c, n_boot, out):
+    L = lower_trips(fr, vi, c)
+    groups = [(r, L[L.residue == r]) for r in sorted(L.residue.unique())]
+    if len(groups) > 1:
+        groups.append(("lower ring", L))
+    rows = []
+    for res, x in groups:
+        for load, y in [(int(l), g) for l, g in x.groupby("load")] + [("all loads", x)]:
+            b = boot_means(y.assign(exit_pct=100.0 * y.out), ["exit_pct"], n_boot)["exit_pct"]
+            dc = y.dest_class.value_counts()
+            rows.append(dict(residue=res, load=load, trips=len(y), runs=y.run.nunique(),
+                             **{k: int(dc.get(k, 0)) for k in ["exit", "lower-ring stop", "Glu stop", "other"]},
+                             pct_exit=round(b[0], 2), pct_exit_lo=round(b[1], 2), pct_exit_hi=round(b[2], 2)))
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S15_trips_from_lower_ring.csv"), index=False)
+
+    base = ["Glu_ring", "DN_ring", "K_cavity", "K_filter", "K_all", "axial_pos", "radial_pos", "n_above"]
+    P = pf[["run", "event", "frame"] + base].copy()
+    P["sum_rings_K"] = P.Glu_ring + P.DN_ring + P.K_cavity + P.K_filter
+    cols = base[:5] + ["sum_rings_K"] + base[5:]
+    d = L.assign(f_stop=L.stop_end * c["stride"], f_after=(L.stop_end + 1) * c["stride"])
+    for tag, f in [("stop", "f_stop"), ("after", "f_after")]:
+        d = d.merge(P.rename(columns={"frame": f, **{k: f"{k}@{tag}" for k in cols}}), on=["run", "event", f])
+    for k in cols:
+        d[f"{k}@diff"] = d[f"{k}@after"] - d[f"{k}@stop"]
+    where = [("stop", "at the stop (last frame)"), ("after", "first frame after leaving"),
+             ("diff", "after minus stop (same trip)")]
+    keys = [f"{k}@{t}" for k in cols for t, _ in where]
+    groups = [(r, d[d.residue == r]) for r in sorted(d.residue.unique())]
+    if len(groups) > 1:
+        groups.append(("lower ring", d))
+    rows = []
+    for res, x in groups:
+        for load, y0 in [(int(l), g) for l, g in x.groupby("load")] + [("all loads", x)]:
+            for grp, y in [("all", y0), ("exit", y0[y0.out == 1]), ("not exit", y0[y0.out == 0])]:
+                if not len(y):
+                    continue
+                b = boot_means(y, keys, n_boot)
+                for t, lab in where:
+                    row = dict(residue=res, load=load, trips=grp, n=len(y), runs=y.run.nunique(), where=lab)
+                    for k in cols:
+                        v, lo, hi = b[f"{k}@{t}"]
+                        row[k], row[f"{k}_lo"], row[f"{k}_hi"] = round(v, 3), round(lo, 3), round(hi, 3)
+                    rows.append(row)
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S15b_forces_lower_ring_stop_vs_after.csv"), index=False)
+
+
 # ------------------------------------------------------------------------------------------------
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -451,6 +539,7 @@ def main():
     print("  S11 load-effect candidates ..."); s11_candidates(pf, T, c, a.n_boot, a.out_dir)
     print("  S12-S13 entries ..."); s12_s13_entries(fr, ev, c, a.out_dir)
     print("  S14 forces at Glu vs at the lower ring ..."); s14_glu_vs_lower(T, pf, c, a.n_boot, a.out_dir)
+    print("  S15 trips from the lower ring ..."); s15_lower_ring(fr, vi, pf, c, a.n_boot, a.out_dir)
     print(f"done: tables in {a.out_dir}")
 
 
