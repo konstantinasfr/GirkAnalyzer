@@ -57,8 +57,15 @@ MOMENTS (one row each)
              same residue at the same load, before the trip's destination moves the ion.
 PER-FRAME TRACE (stop_forces_frames_RUN<n>.csv.gz, next to the moments table): one row per analysed
 ion per used frame, from leaving the SF (end_1) to leaving the cavity (end_2), with state (stop / trip),
-visit, site, next_site, to_exit, load, n_sf, axial_pos, the axial force of every source and its x, y, z
-components, and the water columns of that frame. Any window (another length, another start, every frame
+visit, site, next_site, to_exit, load, n_sf, the axial force of every source and its x, y, z
+components, and the water columns of that frame. Positions in every frame:
+    axial_pos, radial_pos   the ion along the pore axis (A from the middle of the cavity, + = towards the HBC)
+                            and its distance from the axis; ion_x, ion_y, ion_z lab coordinates (A)
+    in_cavity, in_sf        whether the ion is inside the cavity cylinder / the SF this frame
+    n_above, n_below        other cavity K+ above it (SF side) / below it (HBC side)
+    nearest_k, nearest_cav_k   distance to the nearest other K+ (cavity or SF) / nearest other cavity K+
+    cavity_k, filter_k      every other K+ in the cavity / in the SF as "resid:axial:radial:distance"
+                            (A; distance = to this ion), ordered from the SF side down Any window (another length, another start, every frame
 of every trip) can then be rebuilt from it without recomputing the forces.
 POSITION: axial_pos is the ion's position along the pore axis at the moment's reference frame,
 axial_pos_mean its mean over the frames of the moment and axial_pos_end at the last frame (A from the
@@ -395,6 +402,11 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             nmu = np.linalg.norm(mu, axis=1)
             cos_ax = np.divide(mu @ ch2.axis, nmu, out=np.zeros(len(nmu)), where=nmu > 0)  # + = H's point out
         cache = {}
+        # every K+ position along the pore axis and from it (A from the middle of the cavity, + = towards the HBC)
+        k_rel = ipos - ch2.center
+        k_ax = k_rel @ ch2.axis
+        k_rad = np.linalg.norm(k_rel - k_ax[:, None] * ch2.axis, axis=1)
+        k_ids = ions.resids
 
         def on_ion(ion_id):
             """Everything about one ion in this frame, computed once however many moments use it."""
@@ -409,6 +421,22 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             r = dict(v=v, fa=fa, fm=fm, perp=np.sqrt(np.maximum(fm ** 2 - fa ** 2, 0.0)), tots=tots,
                      n_other=int((in_cav & (ions.indices != i)).sum()), n_sf=int(in_sf.sum()),
                      z=float((pos[i] - ch2.center) @ ch2.axis), w=None)
+            if trace_by_frame.get(f):                   # positions of the ion and of every other K+ (trace only)
+                j = int(np.flatnonzero(ions.indices == i)[0])
+                dist = minimum_image(ipos - pos[i], ts.dimensions)
+                dist = np.sqrt((dist * dist).sum(axis=1))
+                others = np.arange(len(ions)) != j
+                cav_o, sf_o = in_cav & others, in_sf & others
+                fmt = lambda sel: ";".join(f"{int(k_ids[x])}:{k_ax[x]:.1f}:{k_rad[x]:.1f}:{dist[x]:.1f}"
+                                           for x in np.flatnonzero(sel)[np.argsort(k_ax[sel])])
+                near = dist[cav_o | sf_o]
+                r.update(pos=dict(
+                    ion_x=round(float(pos[i, 0]), 2), ion_y=round(float(pos[i, 1]), 2), ion_z=round(float(pos[i, 2]), 2),
+                    radial_pos=round(float(k_rad[j]), 2), in_cavity=int(in_cav[j]), in_sf=int(in_sf[j]),
+                    n_above=int((cav_o & (k_ax < k_ax[j])).sum()), n_below=int((cav_o & (k_ax >= k_ax[j])).sum()),
+                    nearest_k=round(float(near.min()), 2) if len(near) else np.nan,
+                    nearest_cav_k=round(float(dist[cav_o].min()), 2) if cav_o.any() else np.nan,
+                    cavity_k=fmt(cav_o), filter_k=fmt(sf_o)))
             if len(wat_o):
                 dO = opos - pos[i]
                 rO = np.sqrt((dO * dO).sum(axis=1))
@@ -444,7 +472,7 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
             r = on_ion(tr["ion_id"])
             row = dict(run=run, event=tr["event"], ion_id=tr["ion_id"], frame=f, frame_step=step,
                        **{c: tr[c][j] for c in TRACE_LABELS},
-                       load=r["n_other"], n_sf=r["n_sf"], axial_pos=round(r["z"], 3))
+                       load=r["n_other"], n_sf=r["n_sf"], axial_pos=round(r["z"], 3), **r.get("pos", {}))
             for o, name in enumerate(OUT):
                 row[name] = round(float(r["fa"][o]), 3)
             for o, name in enumerate(OUT):
