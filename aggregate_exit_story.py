@@ -31,6 +31,12 @@ TABLES (in --out_dir)
                                     repulsion energy, occupied residues, recent arrival from the SF, axis distance)
     S12_entries_around_exits.csv    SF -> cavity entries around each exit, x the average rate
     S13_entries_by_cavity_k.csv     entry and exit rates per 100 ns by cavity K+ count
+    S14_forces_glu_vs_lower_ring.csv  trips from a Glu stop that reach the lower ring (the S05b trips): forces
+                                    on the ion at the last frame of the Glu stop, at its first lower-ring
+                                    contact, and the difference within the same trip, by load at the contact
+                                    (as in S05b) and for all / exit / not-exit trips. Glu_ring, DN_ring,
+                                    K_cavity, K_filter, K_all (= cavity + filter), sum_rings_K (= Glu_ring +
+                                    DN_ring + K_cavity + K_filter), axial_pos, radial_pos, n_above; mean, lo, hi
 Tables written elsewhere that the story also uses:
     stop_forces_by_load.csv (escape / depart_last rows: cavity, filter and total K+ push by load),
     stop_forces_move_vs_escape.csv (share of trips reaching the exit-level push), stop_forces_launch_matched.csv
@@ -190,7 +196,7 @@ def glu_trips(fr, vi, c):
             hit = trip[trip.res.isin(c["lower"])]
             h = hit.iloc[0] if len(hit) else (x.loc[nxt.start] if (nxt is not None and dest in c["lower"]
                                                                    and nxt.start in x.index) else None)
-            row = dict(run=k[0], event=k[1], load_at_leave=int(x.loc[v.end, "load"]) if v.end in x.index else np.nan,
+            row = dict(run=k[0], event=k[1], glu_end=int(v.end), load_at_leave=int(x.loc[v.end, "load"]) if v.end in x.index else np.nan,
                        stay_ns=(v.end - v.start + 1) * c["dt_sc"], dest=dest, out=int(dest == "Exit"), reach=int(h is not None))
             if h is not None:
                 occ = [o for o in str(h.occupied if isinstance(h.occupied, str) else "").split(";") if o]
@@ -388,6 +394,38 @@ def s12_s13_entries(fr, ev, c, out):
     t.round(2).reset_index().to_csv(os.path.join(out, "S13_entries_by_cavity_k.csv"), index=False)
 
 
+def s14_glu_vs_lower(T, pf, c, n_boot, out):
+    """Forces at the last frame of the Glu stop vs at the first lower-ring contact, same trips, by load."""
+    A = T[T.reach == 1].copy()
+    A["f_glu"] = A.glu_end.astype(int) * c["stride"]
+    A["f_low"] = A.sc_frame.astype(int) * c["stride"]
+    base = ["Glu_ring", "DN_ring", "K_cavity", "K_filter", "K_all", "axial_pos", "radial_pos", "n_above"]
+    P = pf[["run", "event", "frame"] + base].copy()
+    P["sum_rings_K"] = P.Glu_ring + P.DN_ring + P.K_cavity + P.K_filter
+    cols = base[:5] + ["sum_rings_K"] + base[5:]
+    d = A[["run", "event", "f_glu", "f_low", "load", "out"]]
+    for tag, f in [("glu", "f_glu"), ("low", "f_low")]:
+        d = d.merge(P.rename(columns={"frame": f, **{k: f"{k}@{tag}" for k in cols}}), on=["run", "event", f])
+    for k in cols:
+        d[f"{k}@diff"] = d[f"{k}@low"] - d[f"{k}@glu"]
+    where = [("glu", "at Glu (last frame of the stop)"), ("low", "at first lower-ring contact"),
+             ("diff", "lower ring minus Glu (same trip)")]
+    fn = lambda z: {f"{k}@{t}": z[f"{k}@{t}"].mean() for k in cols for t, _ in where}
+    rows = []
+    for load, x in [(int(l), g) for l, g in d.groupby("load")] + [("all loads", d)]:
+        for grp, y in [("all", x), ("exit", x[x.out == 1]), ("not exit", x[x.out == 0])]:
+            if not len(y):
+                continue
+            b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
+            for t, lab in where:
+                row = dict(load=load, trips=grp, n=len(y), runs=y.run.nunique(), where=lab)
+                for k in cols:
+                    v, lo, hi = b[f"{k}@{t}"]
+                    row[k], row[f"{k}_lo"], row[f"{k}_hi"] = round(v, 3), round(lo, 3), round(hi, 3)
+                rows.append(row)
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S14_forces_glu_vs_lower_ring.csv"), index=False)
+
+
 # ------------------------------------------------------------------------------------------------
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -412,6 +450,7 @@ def main():
     print("  S09-S10 centre ..."); s09_s10_centre(pf, c, a.n_boot, a.out_dir)
     print("  S11 load-effect candidates ..."); s11_candidates(pf, T, c, a.n_boot, a.out_dir)
     print("  S12-S13 entries ..."); s12_s13_entries(fr, ev, c, a.out_dir)
+    print("  S14 forces at Glu vs at the lower ring ..."); s14_glu_vs_lower(T, pf, c, a.n_boot, a.out_dir)
     print(f"done: tables in {a.out_dir}")
 
 
