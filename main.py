@@ -105,6 +105,9 @@ def main():
                              "t3.5_d2 otherwise")
     parser.add_argument("--stop_forces_stride", type=int, default=None,
                         help="stride of that site-chain analysis (default 5 for G12, 1 otherwise)")
+    parser.add_argument("--stop_forces_no_every_frame", action="store_true",
+                        help="with --stop_forces_only on a strided site-chain analysis (G12): compute only the "
+                             "strided version (results_dir/stop_forces/), skip results_dir/stop_forces_every_frame/")
     parser.add_argument("--hbc_open_closed_only", action="store_true",
                         help="Run only the HBC open vs closed analysis (analysis/hbc_open_closed.py) for "
                              "this run and stop. Results in results_dir/hbc_open_closed/.")
@@ -889,7 +892,8 @@ def main():
         #    the channels  -> results_dir/stop_forces/
         # 2) if the site-chain analysis used a stride (G12): every trajectory frame as well
         #    -> results_dir/stop_forces_every_frame/
-        versions = [(None, "stop_forces")] + ([(1, "stop_forces_every_frame")] if stride > 1 else [])
+        versions = [(None, "stop_forces")] + (
+            [(1, "stop_forces_every_frame")] if stride > 1 and not args.stop_forces_no_every_frame else [])
         for step, folder in versions:
             print(f"\n=== stop forces, {folder} ===")
             run_stop_forces_for_run(
