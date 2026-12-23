@@ -64,8 +64,8 @@ components, and the water columns of that frame. Positions in every frame:
     in_cavity, in_sf        whether the ion is inside the cavity cylinder / the SF this frame
     n_above, n_below        other cavity K+ above it (SF side) / below it (HBC side)
     nearest_k, nearest_cav_k   distance to the nearest other K+ (cavity or SF) / nearest other cavity K+
-    cavity_k, filter_k      every other K+ in the cavity / in the SF as "resid:axial:radial:distance"
-                            (A; distance = to this ion), ordered from the SF side down Any window (another length, another start, every frame
+    cavity_k, filter_k      every other K+ in the cavity / in the SF as "resid:axial:radial:distance:x:y:z"
+                            (A; distance = to this ion; x, y, z lab coordinates), ordered from the SF side down Any window (another length, another start, every frame
 of every trip) can then be rebuilt from it without recomputing the forces.
 POSITION: axial_pos is the ion's position along the pore axis at the moment's reference frame,
 axial_pos_mean its mean over the frames of the moment and axial_pos_end at the last frame (A from the
@@ -427,7 +427,8 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
                 dist = np.sqrt((dist * dist).sum(axis=1))
                 others = np.arange(len(ions)) != j
                 cav_o, sf_o = in_cav & others, in_sf & others
-                fmt = lambda sel: ";".join(f"{int(k_ids[x])}:{k_ax[x]:.1f}:{k_rad[x]:.1f}:{dist[x]:.1f}"
+                fmt = lambda sel: ";".join((f"{int(k_ids[x])}:{k_ax[x]:.1f}:{k_rad[x]:.1f}:{dist[x]:.1f}:"
+                                            f"{ipos[x, 0]:.1f}:{ipos[x, 1]:.1f}:{ipos[x, 2]:.1f}")
                                            for x in np.flatnonzero(sel)[np.argsort(k_ax[sel])])
                 near = dist[cav_o | sf_o]
                 r.update(pos=dict(
