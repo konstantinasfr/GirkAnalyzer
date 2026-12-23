@@ -45,6 +45,9 @@ MOMENTS (one row each)
     escape   EVERY frame from the end of the ion's last stop to leaving the cavity; for an ion that
              never stopped (direct crossing, direct = 1), every frame from leaving the SF to leaving
              the cavity. One row per ion, the mean over those frames.
+    move     EVERY frame from the end of a stop that is NOT the ion's last to the first frame of its next
+             stop: a departure that is caught again, the counterpart of escape (a departure that gets
+             out). One row per such departure, the mean over those frames.
 WATER STRUCTURE (same frames): wcav_n cavity waters; wcav_dip their mean dipole direction along the
 pore axis (cosine; +1 = the H atoms point out towards the HBC, -1 = towards the SF); wnear_above_n /
 wnear_below_n cavity waters with O within 6 A of the ion, above it (SF side) / below it (HBC side), and
@@ -55,7 +58,7 @@ has dip ~ -1, one below ~ +1.
 Forces are averaged over the frames of the site-chain analysis inside the window (GIRK1/2: every 5th
 frame of protein.nc, 0.375 ns apart; GIRK2: every frame, 0.4 ns), so the two channels are compared at
 the same time resolution (--every_frame / step=1: every trajectory frame instead). `load` is the number of other K+ in the cavity at the moment itself (the last frame of
-the window; the middle frame for `mid`; the first frame for `escape`), `load_mean` its mean over the
+the window; the middle frame for `mid`; the first frame for `escape` and `move`), `load_mean` its mean over the
 frames, and `sf_count` (escape rows) the load when the ion left the SF, as in Table S11. Stops of GIRK1/2 come from the stride-5 analysis, so
 stride-5 frame s is trajectory frame 5*s.
 
@@ -196,6 +199,7 @@ def moments_for_run(events, visits, run, stride, dt, window_ns, step=None):
     ev = events[events.run == run]
     vi = visits[visits.run == run]
     last = vi.groupby("event").visit.max()
+    start_of = {(int(v.event), int(v.visit)): int(v.start) for v in vi.itertuples()}
     out = []
     for v in vi.itertuples():
         f0, f1 = int(v.start) * stride, int(v.end) * stride
@@ -206,6 +210,13 @@ def moments_for_run(events, visits, run, stride, dt, window_ns, step=None):
         out.append(dict(base, moment="depart", ref=f1, frames=list(range(max(f0, f1 - w), f1 + 1, step))))
         a = max(f0, mid - (w // step // 2) * step)
         out.append(dict(base, moment="mid", ref=mid, frames=list(range(a, min(f1, a + w) + 1, step))))
+        # move: a departure that does NOT leave the cavity; from the first used frame after this stop to
+        # the first frame of the next stop (as escape runs to end_2), every used frame in between
+        nxt = start_of.get((int(v.event), int(v.visit) + 1))
+        if nxt is not None:
+            b = nxt * stride
+            a = min(f1 + step, b)
+            out.append(dict(base, moment="move", ref=a, frames=list(range(a, b + 1, step))))
     for e in ev.itertuples():
         f = int(e.end_2) * stride
         out.append(dict(event=int(e.event), ion_id=int(e.ion_id), visit=-1, site="", ring="",
@@ -400,7 +411,7 @@ def run_stop_forces_for_run(u, cfg, site_chain_dir, run, out_dir, residue="resid
     df.to_csv(f, index=False)
     dep = df[df.moment == "depart"]
     print(f"saved {f}: {len(dep)} stops, {int((df.moment == 'exit').sum())} cavity exits, "
-          f"{int((df.moment == 'escape').sum())} escapes")
+          f"{int((df.moment == 'escape').sum())} escapes, {int((df.moment == 'move').sum())} moves between stops")
     if len(dep):
         print("  mean force at departure (kcal/mol/A): axial (+ = out), magnitude")
         for g in OUT:

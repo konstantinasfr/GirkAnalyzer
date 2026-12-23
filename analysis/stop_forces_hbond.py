@@ -46,7 +46,7 @@ def _frames(row):
     n, step, ref = int(row.n_frames), int(row.frame_step), int(row.ref_frame)
     if row.moment in ("depart", "exit"):
         return np.arange(ref - (n - 1) * step, ref + 1, step)
-    if row.moment == "escape":
+    if row.moment in ("escape", "move"):
         return np.arange(ref, ref + (n - 1) * step + 1, step)
     a = ref - ((n - 1) // 2) * step                      # mid: centred on ref
     return np.arange(a, a + (n - 1) * step + 1, step)
