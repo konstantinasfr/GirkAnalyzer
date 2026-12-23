@@ -11,7 +11,8 @@ Moments (from the stops in visits.csv):
     exit           the last window before the ion leaves the cavity (end_2)
     escape         ONE mean per permeating ion over every frame from the end of its last stop to end_2
                    (escape_after_stop), or, for ions that never stopped, from end_1 to end_2
-                   (escape_direct); "escape" pools both. Grouped by the number of other K+ in the
+                   (escape_direct); "escape" pools both.
+    launch         the first window after leaving EVERY stop (to the next stop or end_2 at most) Grouped by the number of other K+ in the
                    cavity averaged over those frames (load_mean, rounded), so the pooled value at
                    each load is a mean of per-ion means.
 Force sources: K+ (cavity, filter, other), Glu ring, Asp/Asn ring, cavity water, rest of the protein.
@@ -31,6 +32,11 @@ Outputs (in --out_dir):
                                with a run-bootstrap 95% CI, share of moves reaching the escape median
     stop_forces_arrive_vs_exit.csv  the same for the last --window_ns before reaching the next residue
                                (arrive) vs the last --window_ns before leaving the cavity (exit)
+    stop_forces_launch_by_site.csv, stop_forces_launch_matched.csv
+                               the first --window_ns after leaving a stop (launch): launches that get out
+                               (from the last stop) minus launches caught by the next residue, from the same
+                               residue at the same load, per cell and matched over cells (run-bootstrap CI)
+    stop_forces_frames_all.csv.gz   every per-frame trace (stop_forces_frames_RUN*.csv.gz) pooled, with the channel
     stop_forces_magnitude_by_load.png, stop_forces_escape_magnitude_by_load.png
                                the same with the force magnitude |F| instead of the axial component
 Every source has its axial component (column S, + = out of the cavity) and its magnitude (S_mag,
@@ -189,6 +195,112 @@ def caught_vs_out(df, out_dir, caught="move", out="escape_after_stop", fname="st
               f"{r.get('K_cavity_reaching_out_median_pct')}% / {r.get('K_cavity_reaching_pooled_out_median_pct')}%")
 
 
+LAUNCH_COLS = ["K_cavity", "K_filter", "K_all", "Glu_ring", "DN_ring", "rings", "water_cavity", "protein_rest",
+               "total_core", "total_protein", "axial_pos", "axial_pos_mean", "axial_pos_end", "duration_ns",
+               "wnear_above_n", "wnear_below_n"]
+
+
+def launch_by_site(df, out_dir, n_boot=1000, seed=0, min_n=5):
+    """The first window after leaving a stop (launch): launches that go on to leave the cavity (from the
+    ion's last stop) vs launches caught by the next residue, from the SAME residue at the SAME load.
+
+    Cells = channel x residue left (Glu152, Asp173, ...) x load (other K+ in the cavity at the first frame
+    after the stop). A cell needs >= min_n launches of each kind. Writes
+      stop_forces_launch_by_site.csv  per cell: n_out, n_caught, p_out, mean of every column for both, out - caught
+      stop_forces_launch_matched.csv  per channel (residue = "all") and per channel x residue: out - caught
+                                      averaged over the cells, weighted by n_out, with a 95% CI from 1000
+                                      bootstrap resamples of whole runs (seed 0)
+    axial_pos_mean / axial_pos_end check that both kinds start from the same place."""
+    d = df[df.moment == "launch"].dropna(subset=["load"]).copy()
+    if d.empty:
+        return
+    d["res"] = d.site.astype(str).str.split(".").str[0]
+    d["out"] = (d.is_last == 1).astype(int)
+    d["load"] = d.load.astype(int)
+    cols = [c for c in LAUNCH_COLS if c in d and d[c].notna().any()]
+    rng = np.random.default_rng(seed)
+    cells, matched = [], []
+    for ch in CHANNELS:
+        dc = d[d.channel == ch]
+        if dc.empty:
+            continue
+        ok = []
+        for (res, k), g in dc.groupby(["res", "load"]):
+            o, c = g[g.out == 1], g[g.out == 0]
+            r = dict(channel=ch, residue=res, load=k, n_out=len(o), n_caught=len(c), runs=g.run.nunique(),
+                     p_out=round(100 * len(o) / len(g), 1))
+            for x in cols:
+                r[f"{x}_out"], r[f"{x}_caught"] = o[x].mean(), c[x].mean()
+                r[f"{x}_diff"] = r[f"{x}_out"] - r[f"{x}_caught"]
+            cells.append(r)
+            if len(o) >= min_n and len(c) >= min_n:
+                ok.append((res, k))
+        if not ok:
+            continue
+        dk = dc[[(a, b) in set(ok) for a, b in zip(dc.res, dc.load)]]
+        runs = np.sort(dk.run.unique())
+        ridx = {r: i for i, r in enumerate(runs)}
+        W = rng.multinomial(len(runs), np.ones(len(runs)) / len(runs), size=n_boot).astype(float)  # run weights
+        W = np.vstack([np.ones(len(runs)), W])                                                    # row 0 = data
+        for res in sorted({a for a, _ in ok}) + ["all"]:
+            keys = [(a, b) for a, b in ok if res == "all" or a == res]
+            r = dict(channel=ch, residue=res, cells=len(keys),
+                     n_out=int(sum(((dk.res == a) & (dk.load == b) & (dk.out == 1)).sum() for a, b in keys)),
+                     n_caught=int(sum(((dk.res == a) & (dk.load == b) & (dk.out == 0)).sum() for a, b in keys)))
+            for x in cols:
+                num = np.zeros(n_boot + 1)
+                wsum = np.zeros(n_boot + 1)
+                for a, b in keys:
+                    m = []
+                    for flag in (1, 0):
+                        g = dk[(dk.res == a) & (dk.load == b) & (dk.out == flag)].dropna(subset=[x])
+                        S = np.zeros(len(runs)); N = np.zeros(len(runs))
+                        np.add.at(S, g.run.map(ridx).to_numpy(), g[x].to_numpy())
+                        np.add.at(N, g.run.map(ridx).to_numpy(), 1)
+                        m.append((W @ S, W @ N))
+                    (so, no), (sc, nc) = m
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        diff = so / no - sc / nc
+                    good = np.isfinite(diff)
+                    num[good] += no[good] * diff[good]
+                    wsum[good] += no[good]
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    est = num / wsum
+                r[f"{x}_diff"] = est[0]
+                r[f"{x}_diff_lo"], r[f"{x}_diff_hi"] = np.nanpercentile(est[1:], [2.5, 97.5])
+            matched.append(r)
+    pd.DataFrame(cells).to_csv(os.path.join(out_dir, "stop_forces_launch_by_site.csv"), index=False)
+    if not matched:
+        return
+    pd.DataFrame(matched).to_csv(os.path.join(out_dir, "stop_forces_launch_matched.csv"), index=False)
+    print("\nstop_forces_launch_matched.csv: first window after leaving a stop, launches that get out minus "
+          "launches caught by the next residue, same residue and load (kcal/mol/A, + = out; positions in A):")
+    for r in matched:
+        print(f"  {r['channel']} {r['residue']}: {r['n_out']} out, {r['n_caught']} caught, {r['cells']} cells")
+        for x in ("K_cavity", "K_filter", "rings", "water_cavity", "protein_rest", "total_core", "axial_pos",
+                  "axial_pos_mean"):
+            if f"{x}_diff" in r:
+                print(f"     {x:15s} {r[x + '_diff']:+.2f} [{r[x + '_diff_lo']:+.2f},{r[x + '_diff_hi']:+.2f}]")
+
+
+def pool_frames(a, out_dir):
+    """Pool the per-frame traces (RUN*/<folder>/stop_forces_frames_RUN*.csv.gz) into
+    stop_forces_frames_all.csv.gz, with the channel, so any window can be rebuilt without a rerun."""
+    parts = []
+    for lab, base, folder in (("GIRK1/2", a.g12, "stop_forces_every_frame" if a.g12_every_frame else "stop_forces"),
+                              ("GIRK2", a.g2, "stop_forces")):
+        if not base:
+            continue
+        files = sorted(glob.glob(os.path.join(base, "RUN*", folder, "stop_forces_frames_RUN*.csv.gz")))
+        if files:
+            parts.append(pd.concat([pd.read_csv(f) for f in files], ignore_index=True).assign(channel=lab))
+            print(f"{lab}: per-frame traces from {len(files)} runs, {sum(len(p) for p in parts[-1:])} ion-frames")
+    if parts:
+        f = os.path.join(out_dir, "stop_forces_frames_all.csv.gz")
+        pd.concat(parts, ignore_index=True).to_csv(f, index=False, compression="gzip")
+        print(f"saved {f}")
+
+
 def plot_by_load(t, out, moment="depart_last", ylabel="Axial force at departure\n(kcal/mol/Å, + = out)",
                  xlabel="Other K⁺ in the cavity", suffix=""):
     """suffix "" = axial component, "_mag" = magnitude."""
@@ -304,6 +416,10 @@ def main():
         caught_vs_out(df, a.out_dir, caught="arrive", out="exit", fname="stop_forces_arrive_vs_exit.csv",
                       title="the last window before reaching the next residue (arrive) vs the last window "
                             "before leaving the cavity (exit, ions that stopped)")
+
+    if (df.moment == "launch").any():
+        launch_by_site(df, a.out_dir)
+    pool_frames(a, a.out_dir)
 
     if a.hbond:
         from analysis.stop_forces_hbond import run_hbond_tests

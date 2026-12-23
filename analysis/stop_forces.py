@@ -50,6 +50,19 @@ MOMENTS (one row each)
              out). One row per such departure, the mean over those frames.
     arrive   the last --window_ns before the first frame of the next stop, for the same departures: the
              counterpart of exit (the last --window_ns before leaving the cavity).
+    launch   the FIRST --window_ns after the ion leaves EVERY stop (from the first used frame after the
+             stop), cut short at the end of the trip (the first frame of the next stop, or end_2 after the
+             last stop). Every launch starts at a residue, so launches that go on to leave the cavity
+             (is_last = 1) and launches caught by the next residue (is_last = 0) can be compared from the
+             same residue at the same load, before the trip's destination moves the ion.
+PER-FRAME TRACE (stop_forces_frames_RUN<n>.csv.gz, next to the moments table): one row per analysed
+ion per used frame, from leaving the SF (end_1) to leaving the cavity (end_2), with state (stop / trip),
+visit, site, next_site, to_exit, load, n_sf, axial_pos, the axial force of every source and its x, y, z
+components, and the water columns of that frame. Any window (another length, another start, every frame
+of every trip) can then be rebuilt from it without recomputing the forces.
+POSITION: axial_pos is the ion's position along the pore axis at the moment's reference frame,
+axial_pos_mean its mean over the frames of the moment and axial_pos_end at the last frame (A from the
+middle of the cavity, + = towards the HBC; same 0 as the site-chain positions with the sign reversed).
 WATER STRUCTURE (same frames): wcav_n cavity waters; wcav_dip their mean dipole direction along the
 pore axis (cosine; +1 = the H atoms point out towards the HBC, -1 = towards the SF); wnear_above_n /
 wnear_below_n cavity waters with O within 6 A of the ion, above it (SF side) / below it (HBC side), and
@@ -60,7 +73,7 @@ has dip ~ -1, one below ~ +1.
 Forces are averaged over the frames of the site-chain analysis inside the window (GIRK1/2: every 5th
 frame of protein.nc, 0.375 ns apart; GIRK2: every frame, 0.4 ns), so the two channels are compared at
 the same time resolution (--every_frame / step=1: every trajectory frame instead). `load` is the number of other K+ in the cavity at the moment itself (the last frame of
-the window; the middle frame for `mid`; the first frame for `escape` and `move`), `load_mean` its mean over the
+the window; the middle frame for `mid`; the first frame for `escape`, `move` and `launch`), `load_mean` its mean over the
 frames, and `sf_count` (escape rows) the load when the ion left the SF, as in Table S11. Stops of GIRK1/2 come from the stride-5 analysis, so
 stride-5 frame s is trajectory frame 5*s.
 
@@ -74,7 +87,8 @@ standalone, one run at a time, on the machine with the trajectories:
     python3 analysis/stop_forces.py --system G2 --run 0 \
         --site_chain_dir /path/girk_analyser_results/G2/aggregated_site_chain/t3.5_d2
 Default --top/--traj are the paths main.py uses (jaguar/GIRK12_WT/RUN<n> or GIRK2_WT/RUN<n>,
-com_4fs.prmtop + protein.nc). Output: <results>/<system>/RUN<n>/stop_forces/stop_forces_RUN<n>.csv.
+com_4fs.prmtop + protein.nc). Output: <results>/<system>/RUN<n>/stop_forces/stop_forces_RUN<n>.csv and
+stop_forces_frames_RUN<n>.csv.gz.
 Pool the runs with aggregate_stop_forces.py.
 """
 import argparse
@@ -202,6 +216,7 @@ def moments_for_run(events, visits, run, stride, dt, window_ns, step=None):
     vi = visits[visits.run == run]
     last = vi.groupby("event").visit.max()
     start_of = {(int(v.event), int(v.visit)): int(v.start) for v in vi.itertuples()}
+    end2_of = {int(e.event): int(e.end_2) for e in ev.itertuples()}
     out = []
     for v in vi.itertuples():
         f0, f1 = int(v.start) * stride, int(v.end) * stride
@@ -215,6 +230,12 @@ def moments_for_run(events, visits, run, stride, dt, window_ns, step=None):
         # move: a departure that does NOT leave the cavity; from the first used frame after this stop to
         # the first frame of the next stop (as escape runs to end_2), every used frame in between
         nxt = start_of.get((int(v.event), int(v.visit) + 1))
+        # launch: the first window after leaving this stop, up to the end of the trip (next stop or end_2)
+        trip_end = nxt * stride if nxt is not None else (end2_of[int(v.event)] * stride
+                                                          if int(v.event) in end2_of else None)
+        if trip_end is not None and trip_end > f1:
+            a = min(f1 + step, trip_end)
+            out.append(dict(base, moment="launch", ref=a, frames=list(range(a, min(a + w, trip_end) + 1, step))))
         if nxt is not None:
             b = nxt * stride
             a = min(f1 + step, b)
@@ -243,8 +264,43 @@ def moments_for_run(events, visits, run, stride, dt, window_ns, step=None):
     return out
 
 
-def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, progress=True, step=None):
-    """One row per moment; `u` is an MDAnalysis Universe of protein.nc with prmtop charges."""
+TRACE_LABELS = ["state", "visit", "site", "next_site", "to_exit"]
+
+
+def per_frame_traces(events, visits, run, stride, step, n_traj):
+    """Every used frame of every analysed ion from end_1 to end_2, labelled by what the ion is doing:
+    state      "stop" (inside a stop of visits.csv) or "trip" (between stops, before the first, after the last)
+    visit      the stop the ion is in (stop) or last left (trip); -1 before its first stop
+    site       that stop's residue (e.g. E152.2a); "SF" before the first stop
+    next_site  the residue of the next stop, or "Exit" if none follows
+    to_exit    1 if no further stop follows (the ion's next move is out of the cavity)"""
+    step = int(step or stride)
+    ev = events[events.run == run]
+    vi = visits[visits.run == run].sort_values(["event", "visit"])
+    out = []
+    for e in ev.itertuples():
+        st = vi[vi.event == e.event]
+        starts, ends = st.start.to_numpy() * stride, st.end.to_numpy() * stride
+        sites, nums = st.site.astype(str).to_numpy(), st.visit.to_numpy()
+        frames = [f for f in range(int(e.end_1) * stride, int(e.end_2) * stride + 1, step) if 0 <= f < n_traj]
+        lab = {c: [] for c in TRACE_LABELS}
+        for f in frames:
+            k = int(np.searchsorted(starts, f, side="right")) - 1     # last stop that started at or before f
+            inside = k >= 0 and f <= ends[k]
+            nxt = k + 1
+            lab["state"].append("stop" if inside else "trip")
+            lab["visit"].append(int(nums[k]) if k >= 0 else -1)
+            lab["site"].append(sites[k] if k >= 0 else "SF")
+            lab["next_site"].append(sites[nxt] if nxt < len(sites) else "Exit")
+            lab["to_exit"].append(int(nxt >= len(sites)))
+        out.append(dict(event=int(e.event), ion_id=int(e.ion_id), frames=frames, **lab))
+    return out
+
+
+def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, progress=True, step=None,
+                    per_frame=True):
+    """One row per moment; `u` is an MDAnalysis Universe of protein.nc with prmtop charges.
+    Returns (moments table, per-frame table); the per-frame table is empty if per_frame is False."""
     ions = u.select_atoms(ION_SEL)
     ion_index = {int(a.resid): int(a.index) for a in ions}
     q = u.atoms.charges.astype(np.float64)
@@ -297,8 +353,16 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
                 perp=np.zeros(len(OUT)), tot=np.zeros(len(cutoffs)), n=0, load=0,
                 w=dict.fromkeys(("cav", "cav_cos", "ab", "be", "ab_cos", "be_cos", "shell"), 0.0))
            for _ in moments]
-    load, zpos = {}, {}
-    frames = sorted(by_frame)
+    load, zpos, zsum, zend = {}, {}, {}, {}
+    # per-frame trace of every analysed ion: every used frame from leaving the SF (end_1) to leaving the
+    # cavity (end_2), so any window can be rebuilt later without rerunning (stop_forces_frames_RUN<n>.csv.gz)
+    traces = per_frame_traces(events, visits, run, cfg["stride"], step, n_traj) if per_frame else []
+    trace_by_frame = {}
+    for t, tr in enumerate(traces):
+        for j, f in enumerate(tr["frames"]):
+            trace_by_frame.setdefault(f, []).append((t, j))
+    frame_rows = []
+    frames = sorted(set(by_frame) | set(trace_by_frame))
     it = frames
     if progress:
         try:
@@ -330,36 +394,70 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
                            for c in range(3)], axis=1)
             nmu = np.linalg.norm(mu, axis=1)
             cos_ax = np.divide(mu @ ch2.axis, nmu, out=np.zeros(len(nmu)), where=nmu > 0)  # + = H's point out
-        for k in by_frame[f]:
-            m = moments[k]
-            i = ion_index[m["ion_id"]]
+        cache = {}
+
+        def on_ion(ion_id):
+            """Everything about one ion in this frame, computed once however many moments use it."""
+            if ion_id in cache:
+                return cache[ion_id]
+            i = ion_index[ion_id]
             vecs, tots = force_vectors(i, pos, q, ts.dimensions, ch2.axis, res_start, res_of_atom,
-                                      g, len(GROUPS), cutoffs)
+                                       g, len(GROUPS), cutoffs)
             v = MIX @ vecs                              # (n_out, 3) in this frame
             fa = v @ ch2.axis
             fm = np.linalg.norm(v, axis=1)
-            acc[k]["vec"] += v
-            acc[k]["ax"] += fa
-            acc[k]["mag"] += fm
-            acc[k]["perp"] += np.sqrt(np.maximum(fm ** 2 - fa ** 2, 0.0))
-            acc[k]["tot"] += tots
-            acc[k]["n"] += 1
+            r = dict(v=v, fa=fa, fm=fm, perp=np.sqrt(np.maximum(fm ** 2 - fa ** 2, 0.0)), tots=tots,
+                     n_other=int((in_cav & (ions.indices != i)).sum()), n_sf=int(in_sf.sum()),
+                     z=float((pos[i] - ch2.center) @ ch2.axis), w=None)
             if len(wat_o):
-                w = acc[k]["w"]
                 dO = opos - pos[i]
                 rO = np.sqrt((dO * dO).sum(axis=1))
                 zO = dO @ ch2.axis                             # < 0: water above the ion (towards the SF)
                 ab = in_cav_w & (rO <= NEAR) & (zO < 0)
                 be = in_cav_w & (rO <= NEAR) & (zO >= 0)
-                w["cav"] += in_cav_w.sum(); w["cav_cos"] += cos_ax[in_cav_w].sum()
-                w["ab"] += ab.sum(); w["ab_cos"] += cos_ax[ab].sum()
-                w["be"] += be.sum(); w["be_cos"] += cos_ax[be].sum()
-                w["shell"] += (rO <= SHELL).sum()
-            n_other = int((in_cav & (ions.indices != i)).sum())
-            acc[k]["load"] += n_other
+                r["w"] = dict(cav=in_cav_w.sum(), cav_cos=cos_ax[in_cav_w].sum(), ab=ab.sum(),
+                              ab_cos=cos_ax[ab].sum(), be=be.sum(), be_cos=cos_ax[be].sum(),
+                              shell=(rO <= SHELL).sum())
+            cache[ion_id] = r
+            return r
+
+        for k in by_frame.get(f, []):
+            m = moments[k]
+            r = on_ion(m["ion_id"])
+            acc[k]["vec"] += r["v"]
+            acc[k]["ax"] += r["fa"]
+            acc[k]["mag"] += r["fm"]
+            acc[k]["perp"] += r["perp"]
+            acc[k]["tot"] += r["tots"]
+            acc[k]["n"] += 1
+            if r["w"] is not None:
+                for key, val in r["w"].items():
+                    acc[k]["w"][key] += val
+            acc[k]["load"] += r["n_other"]
+            zsum[k] = zsum.get(k, 0.0) + r["z"]
+            zend[k] = r["z"]                                # frames run in order: the last one stays
             if f == m["ref"]:
-                load[k] = n_other
-                zpos[k] = float((pos[i] - ch2.center) @ ch2.axis)
+                load[k] = r["n_other"]
+                zpos[k] = r["z"]
+        for t, j in trace_by_frame.get(f, []):
+            tr = traces[t]
+            r = on_ion(tr["ion_id"])
+            row = dict(run=run, event=tr["event"], ion_id=tr["ion_id"], frame=f, frame_step=step,
+                       **{c: tr[c][j] for c in TRACE_LABELS},
+                       load=r["n_other"], n_sf=r["n_sf"], axial_pos=round(r["z"], 3))
+            for o, name in enumerate(OUT):
+                row[name] = round(float(r["fa"][o]), 3)
+            for o, name in enumerate(OUT):
+                for c, xyz in enumerate("xyz"):
+                    row[f"{name}_{xyz}"] = round(float(r["v"][o, c]), 3)
+            w = r["w"]
+            if w is not None:
+                ratio = lambda x, y: round(float(x / y), 3) if y > 0 else np.nan
+                row.update(wcav_n=int(w["cav"]), wcav_dip=ratio(w["cav_cos"], w["cav"]),
+                           wnear_above_n=int(w["ab"]), wnear_below_n=int(w["be"]),
+                           wnear_above_dip=ratio(w["ab_cos"], w["ab"]), wnear_below_dip=ratio(w["be_cos"], w["be"]),
+                           wshell_n=int(w["shell"]))
+            frame_rows.append(row)
     rows = []
     for k, m in enumerate(moments):
         a = acc[k]
@@ -370,7 +468,9 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
         row.update(run=run, ref_frame=m["ref"], n_frames=a["n"], frame_step=step, k_other_in_totals=0,
                    duration_ns=round(a["n"] * cfg["dt"] * step, 4),
                    load=load.get(k, np.nan), load_mean=round(a["load"] / a["n"], 3),
-                   axial_pos=zpos.get(k, np.nan), direct=m.get("direct", np.nan),
+                   axial_pos=zpos.get(k, np.nan),
+                   axial_pos_mean=round(zsum[k] / a["n"], 3) if k in zsum else np.nan,
+                   axial_pos_end=round(zend[k], 3) if k in zend else np.nan, direct=m.get("direct", np.nan),
                    sf_count=m.get("sf_count", np.nan))
         n = a["n"]
         for o, name in enumerate(OUT):
@@ -389,7 +489,7 @@ def run_stop_forces(u, cfg, events, visits, run, window_ns=0.75, cutoff=20.0, pr
                    wnear_above_dip=ratio(w["ab_cos"], w["ab"]), wnear_below_dip=ratio(w["be_cos"], w["be"]),
                    wshell_n=round(w["shell"] / n, 3))
         rows.append(row)
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), pd.DataFrame(frame_rows)
 
 
 def run_stop_forces_for_run(u, cfg, site_chain_dir, run, out_dir, residue="residue_a5b3",
@@ -409,14 +509,19 @@ def run_stop_forces_for_run(u, cfg, site_chain_dir, run, out_dir, residue="resid
     if not (events.run == run).any():
         print(f"stop_forces: run {run} has no analysed ions in {res / 'events.csv'}; nothing to do")
         return None
-    df = run_stop_forces(u, cfg, events, visits, run, window_ns, cutoff, step=step)
+    df, fr = run_stop_forces(u, cfg, events, visits, run, window_ns, cutoff, step=step)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     f = out / f"stop_forces_RUN{run}.csv"
     df.to_csv(f, index=False)
+    if len(fr):
+        ff = out / f"stop_forces_frames_RUN{run}.csv.gz"
+        fr.to_csv(ff, index=False, compression="gzip")
+        print(f"saved {ff}: {len(fr)} ion-frames ({int((fr.state == 'trip').sum())} between stops)")
     dep = df[df.moment == "depart"]
     print(f"saved {f}: {len(dep)} stops, {int((df.moment == 'exit').sum())} cavity exits, "
-          f"{int((df.moment == 'escape').sum())} escapes, {int((df.moment == 'move').sum())} moves between stops")
+          f"{int((df.moment == 'escape').sum())} escapes, {int((df.moment == 'move').sum())} moves between stops, "
+          f"{int((df.moment == 'launch').sum())} launches")
     if len(dep):
         print("  mean force at departure (kcal/mol/A): axial (+ = out), magnitude")
         for g in OUT:
