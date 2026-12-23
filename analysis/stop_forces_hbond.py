@@ -44,7 +44,7 @@ B, SEED = 1000, 0
 def _frames(row):
     """The trajectory frames the force of this row was averaged over (as in stop_forces.moments_for_run)."""
     n, step, ref = int(row.n_frames), int(row.frame_step), int(row.ref_frame)
-    if row.moment in ("depart", "exit"):
+    if row.moment in ("depart", "exit", "arrive"):
         return np.arange(ref - (n - 1) * step, ref + 1, step)
     if row.moment in ("escape", "move"):
         return np.arange(ref, ref + (n - 1) * step + 1, step)

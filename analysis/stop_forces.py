@@ -48,6 +48,8 @@ MOMENTS (one row each)
     move     EVERY frame from the end of a stop that is NOT the ion's last to the first frame of its next
              stop: a departure that is caught again, the counterpart of escape (a departure that gets
              out). One row per such departure, the mean over those frames.
+    arrive   the last --window_ns before the first frame of the next stop, for the same departures: the
+             counterpart of exit (the last --window_ns before leaving the cavity).
 WATER STRUCTURE (same frames): wcav_n cavity waters; wcav_dip their mean dipole direction along the
 pore axis (cosine; +1 = the H atoms point out towards the HBC, -1 = towards the SF); wnear_above_n /
 wnear_below_n cavity waters with O within 6 A of the ion, above it (SF side) / below it (HBC side), and
@@ -217,6 +219,9 @@ def moments_for_run(events, visits, run, stride, dt, window_ns, step=None):
             b = nxt * stride
             a = min(f1 + step, b)
             out.append(dict(base, moment="move", ref=a, frames=list(range(a, b + 1, step))))
+            # arrive: the last window before the first frame of the next stop (the counterpart of exit,
+            # the last window before end_2); may reach back into this stop when the move is short
+            out.append(dict(base, moment="arrive", ref=b, frames=list(range(max(0, b - w), b + 1, step))))
     for e in ev.itertuples():
         f = int(e.end_2) * stride
         out.append(dict(event=int(e.event), ion_id=int(e.ion_id), visit=-1, site="", ring="",

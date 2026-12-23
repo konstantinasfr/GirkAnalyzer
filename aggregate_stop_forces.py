@@ -29,6 +29,8 @@ Outputs (in --out_dir):
     stop_forces_move_vs_escape.csv  departures caught again (move) vs departures from the last stop that
                                get out (escape_after_stop), per channel and load: means, escape - move
                                with a run-bootstrap 95% CI, share of moves reaching the escape median
+    stop_forces_arrive_vs_exit.csv  the same for the last --window_ns before reaching the next residue
+                               (arrive) vs the last --window_ns before leaving the cavity (exit)
     stop_forces_magnitude_by_load.png, stop_forces_escape_magnitude_by_load.png
                                the same with the force magnitude |F| instead of the axial component
 Every source has its axial component (column S, + = out of the cavity) and its magnitude (S_mag,
@@ -136,52 +138,55 @@ MOVE_COLS = ["K_cavity", "K_filter", "K_all", "Glu_ring", "DN_ring", "rings", "w
              "total_core", "total_protein", "K_cavity_mag", "K_cavity_perp", "wnear_above_n", "wnear_below_n"]
 
 
-def move_vs_escape(df, out_dir, n_boot=2000, seed=0):
-    """Departures that are caught again (move) vs departures from the last stop that get out
-    (escape_after_stop), per channel and load (other K+ in the cavity, averaged over the frames).
-    Writes stop_forces_move_vs_escape.csv: means of both, escape - move with a run-bootstrap 95% CI, and
-    the share of moves whose total_core / K_cavity reaches the median of the escapes at that load."""
+def caught_vs_out(df, out_dir, caught="move", out="escape_after_stop", fname="stop_forces_move_vs_escape.csv",
+                  title="the whole trip from a stop: caught by the next residue (move) vs out of the cavity "
+                        "(escape after the last stop)", n_boot=1000, seed=0):
+    """Departures that are caught again vs departures from the last stop that get out, per channel and
+    load (other K+ in the cavity). Writes <fname>: means of both, out - caught with a run-bootstrap 95% CI,
+    and the share of caught rows whose total_core / K_cavity reaches the median of the out rows at that
+    load (_reaching_out_median_pct) and over all loads together (_reaching_pooled_out_median_pct)."""
     rng = np.random.default_rng(seed)
+    d0 = df
+    if out == "exit":                                   # only ions that stopped, as for escape_after_stop
+        stopped = df[df.moment_class == "escape_after_stop"][["channel", "run", "event"]]
+        ex = df[df.moment_class == "exit"].merge(stopped, on=["channel", "run", "event"])
+        d0 = pd.concat([df[df.moment_class != "exit"], ex], ignore_index=True)
     rows = []
     for ch in CHANNELS:
-        d = df[(df.channel == ch) & df.moment_class.isin(["move", "escape_after_stop"])].dropna(subset=["load"])
-        if not (d.moment_class == "move").any():
+        d = d0[(d0.channel == ch) & d0.moment_class.isin([caught, out])].dropna(subset=["load"])
+        if not (d.moment_class == caught).any():
             continue
+        pooled = {c: d[d.moment_class == out][c].median() for c in ("total_core", "K_cavity") if c in d}
         for k, g in d.groupby("load"):
-            mv, es = g[g.moment_class == "move"], g[g.moment_class == "escape_after_stop"]
-            if len(mv) < MIN_N or len(es) < MIN_N:
+            cg, og = g[g.moment_class == caught], g[g.moment_class == out]
+            if len(cg) < MIN_N or len(og) < MIN_N:
                 continue
-            r = dict(channel=ch, load=int(k), n_move=len(mv), n_escape=len(es), runs=g.run.nunique(),
-                     p_escape=round(100 * len(es) / len(g), 1))
+            r = dict(channel=ch, load=int(k), n_caught=len(cg), n_out=len(og), runs=g.run.nunique(),
+                     p_out=round(100 * len(og) / len(g), 1))
             runs = g.run.unique()
             G = {x: g[g.run == x] for x in runs}
             boots = [pd.concat([G[x] for x in rng.choice(runs, len(runs))]) for _ in range(n_boot)]
             for c in [c for c in MOVE_COLS if c in g and g[c].notna().any()]:
-                r[f"{c}_move"], r[f"{c}_escape"] = mv[c].mean(), es[c].mean()
-                diff = [b[b.moment_class == "escape_after_stop"][c].mean() - b[b.moment_class == "move"][c].mean()
-                        for b in boots]
-                r[f"{c}_diff"] = r[f"{c}_escape"] - r[f"{c}_move"]
+                r[f"{c}_caught"], r[f"{c}_out"] = cg[c].mean(), og[c].mean()
+                diff = [b[b.moment_class == out][c].mean() - b[b.moment_class == caught][c].mean() for b in boots]
+                r[f"{c}_diff"] = r[f"{c}_out"] - r[f"{c}_caught"]
                 r[f"{c}_diff_lo"], r[f"{c}_diff_hi"] = np.nanpercentile(diff, [2.5, 97.5])
-            for c in ("total_core", "K_cavity"):
-                if c in g:
-                    r[f"{c}_moves_reaching_escape_median_pct"] = round(100 * (mv[c] >= es[c].median()).mean(), 1)
+            for c, med in pooled.items():
+                r[f"{c}_reaching_out_median_pct"] = round(100 * (cg[c] >= og[c].median()).mean(), 1)
+                r[f"{c}_reaching_pooled_out_median_pct"] = round(100 * (cg[c] >= med).mean(), 1)
             rows.append(r)
     if not rows:
         return
-    t = pd.DataFrame(rows)
-    t.to_csv(os.path.join(out_dir, "stop_forces_move_vs_escape.csv"), index=False)
-    print("\nDepartures caught again (move) vs departures from the last stop that get out (escape), "
-          "mean axial force (kcal/mol/A, + = out); escape - move with run-bootstrap 95% CI:")
+    pd.DataFrame(rows).to_csv(os.path.join(out_dir, fname), index=False)
+    print(f"\n{fname}: {title}; mean axial force (kcal/mol/A, + = out), out - caught with run-bootstrap 95% CI:")
     for r in rows:
-        print(f"  {r['channel']} load {r['load']}: {r['n_move']} moves, {r['n_escape']} escapes "
-              f"({r['p_escape']}% of departures get out)")
+        print(f"  {r['channel']} load {r['load']}: {r['n_caught']} caught, {r['n_out']} out ({r['p_out']}% get out)")
         for c in ("K_cavity", "K_filter", "rings", "water_cavity", "protein_rest", "total_core"):
-            if f"{c}_move" in r:
-                print(f"     {c:13s} move {r[c + '_move']:+6.2f}  escape {r[c + '_escape']:+6.2f}  "
+            if f"{c}_caught" in r:
+                print(f"     {c:13s} caught {r[c + '_caught']:+6.2f}  out {r[c + '_out']:+6.2f}  "
                       f"diff {r[c + '_diff']:+.2f} [{r[c + '_diff_lo']:+.2f},{r[c + '_diff_hi']:+.2f}]")
-        print(f"     moves reaching the escape median: total_core "
-              f"{r.get('total_core_moves_reaching_escape_median_pct', np.nan)}%, K_cavity "
-              f"{r.get('K_cavity_moves_reaching_escape_median_pct', np.nan)}%")
+        print(f"     caught rows reaching the median of the out rows (this load / all loads): K_cavity "
+              f"{r.get('K_cavity_reaching_out_median_pct')}% / {r.get('K_cavity_reaching_pooled_out_median_pct')}%")
 
 
 def plot_by_load(t, out, moment="depart_last", ylabel="Axial force at departure\n(kcal/mol/Å, + = out)",
@@ -294,7 +299,11 @@ def main():
                          xlabel="Other K⁺ in the cavity (mean over escape)")
 
     if (df.moment == "move").any():
-        move_vs_escape(df, a.out_dir)
+        caught_vs_out(df, a.out_dir)
+    if (df.moment == "arrive").any():
+        caught_vs_out(df, a.out_dir, caught="arrive", out="exit", fname="stop_forces_arrive_vs_exit.csv",
+                      title="the last window before reaching the next residue (arrive) vs the last window "
+                            "before leaving the cavity (exit, ions that stopped)")
 
     if a.hbond:
         from analysis.stop_forces_hbond import run_hbond_tests
