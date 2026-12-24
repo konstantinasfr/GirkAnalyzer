@@ -36,13 +36,15 @@ TABLES (in --out_dir)
                                     contact, and the difference within the same trip, by load at the contact
                                     (as in S05b) and for all / exit / not-exit trips. Glu_ring, DN_ring,
                                     K_cavity, K_filter, K_all (= cavity + filter), sum_rings_K (= Glu_ring +
-                                    DN_ring + K_cavity + K_filter), axial_pos, radial_pos, n_above; mean, lo, hi
+                                    DN_ring + K_cavity + K_filter), net_all (= every source: K+ of all kinds, both
+                                    rings, rest of the protein, all water, Cl-, lipids/PIP2), axial_pos, radial_pos,
+                                    n_above; mean, lo, hi
     S15_trips_from_lower_ring.csv   trips leaving a lower-ring stop (Asn184, or Asp173 / Asn184), per residue and for
                                     the whole ring, by load at the last frame of the stop: trips, where they end
                                     (exit / lower-ring stop / Glu stop / other) and % exit with its CI
     S15b_forces_lower_ring_stop_vs_after.csv  the same trips: forces at the last frame of the stop, at the first
                                     frame after it, and the difference (same trip), by residue, load and
-                                    all / exit / not-exit trips; same columns as S14
+                                    all / exit / not-exit trips; same columns as S14 (incl. net_all)
 Tables written elsewhere that the story also uses:
     stop_forces_by_load.csv (escape / depart_last rows: cavity, filter and total K+ push by load),
     stop_forces_move_vs_escape.csv (share of trips reaching the exit-level push), stop_forces_launch_matched.csv
@@ -65,6 +67,9 @@ CH = {
     "G12": dict(glu=["E152", "E141"], lower=["N184", "D173"], stride=5, dt_sc=0.375, dt=0.075, n_res=8),
 }
 res_of = lambda s: str(s).split(".")[0]
+# every source of the axial force in the per-frame file; their sum is the net force on the ion from all atoms
+ALL_GROUPS = ["K_cavity", "K_filter", "K_other", "Glu_ring", "DN_ring", "protein_rest", "water_cavity", "water_other",
+              "Cl", "other"]
 
 
 # ------------------------------------------------------------------------------------------------
@@ -406,9 +411,10 @@ def s14_glu_vs_lower(T, pf, c, n_boot, out):
     A["f_glu"] = A.glu_end.astype(int) * c["stride"]
     A["f_low"] = A.sc_frame.astype(int) * c["stride"]
     base = ["Glu_ring", "DN_ring", "K_cavity", "K_filter", "K_all", "axial_pos", "radial_pos", "n_above"]
-    P = pf[["run", "event", "frame"] + base].copy()
+    P = pf[["run", "event", "frame"] + base + [g for g in ALL_GROUPS if g not in base]].copy()
     P["sum_rings_K"] = P.Glu_ring + P.DN_ring + P.K_cavity + P.K_filter
-    cols = base[:5] + ["sum_rings_K"] + base[5:]
+    P["net_all"] = P[ALL_GROUPS].sum(axis=1)
+    cols = base[:5] + ["sum_rings_K", "net_all"] + base[5:]
     d = A[["run", "event", "f_glu", "f_low", "load", "out"]]
     for tag, f in [("glu", "f_glu"), ("low", "f_low")]:
         d = d.merge(P.rename(columns={"frame": f, **{k: f"{k}@{tag}" for k in cols}}), on=["run", "event", f])
@@ -484,9 +490,10 @@ def s15_lower_ring(fr, vi, pf, c, n_boot, out):
     pd.DataFrame(rows).to_csv(os.path.join(out, "S15_trips_from_lower_ring.csv"), index=False)
 
     base = ["Glu_ring", "DN_ring", "K_cavity", "K_filter", "K_all", "axial_pos", "radial_pos", "n_above"]
-    P = pf[["run", "event", "frame"] + base].copy()
+    P = pf[["run", "event", "frame"] + base + [g for g in ALL_GROUPS if g not in base]].copy()
     P["sum_rings_K"] = P.Glu_ring + P.DN_ring + P.K_cavity + P.K_filter
-    cols = base[:5] + ["sum_rings_K"] + base[5:]
+    P["net_all"] = P[ALL_GROUPS].sum(axis=1)
+    cols = base[:5] + ["sum_rings_K", "net_all"] + base[5:]
     d = L.assign(f_stop=L.stop_end * c["stride"], f_after=(L.stop_end + 1) * c["stride"])
     for tag, f in [("stop", "f_stop"), ("after", "f_after")]:
         d = d.merge(P.rename(columns={"frame": f, **{k: f"{k}@{tag}" for k in cols}}), on=["run", "event", f])
