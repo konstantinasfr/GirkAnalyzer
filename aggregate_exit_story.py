@@ -23,7 +23,8 @@ TABLES (in --out_dir)
                                     where the trips that reach it end (stop at lower ring / back to Glu / exit)
     S05d_trips_from_glu_by_load_outcome.csv  all trips leaving a Glu stop, by load when leaving: reach the lower ring,
                                     or not; those that do not reach it split into exit (and how many of those last
-                                    only 0-1 site-chain frames, too fast to see a contact) and no exit (next stop at Glu)
+                                    only 0-1 site-chain frames, too fast to see a contact) and no exit (next stop at Glu);
+                                    and the simpler split by what comes next: next stop at the lower ring / at Glu / exit
     S06_exit_by_ions_above.csv      at the first lower-ring contact of those trips: exit % by load x K+ above
     S07_crossing_out_vs_caught.csv  same trips, first lower-ring contact frame: exit minus caught, same load and
                                     same load + depth; and push per extra K+, exit per push, exit per extra K+
@@ -248,7 +249,7 @@ def s05_s06_trips(T, out):
     q.to_csv(os.path.join(out, "S06_exit_by_ions_above.csv"), index=False)
 
 
-def s05d_trips_outcome(T, out):
+def s05d_trips_outcome(T, c, out):
     """Every trip leaving a Glu stop, by load when leaving: reach the lower ring or not, and what the others do."""
     T = T.dropna(subset=["load_at_leave"])
     rows = []
@@ -259,7 +260,10 @@ def s05d_trips_outcome(T, out):
                          no_reach_exit=len(ex), pct_no_reach_exit=round(100 * len(ex) / n, 2),
                          no_reach_exit_0to1_frames=int((ex.trip_frames <= 1).sum()),
                          no_reach_no_exit=len(back), pct_no_reach_no_exit=round(100 * len(back) / n, 2),
-                         reach_exit=int(x[(x.reach == 1)].out.sum())))
+                         reach_exit=int(x[(x.reach == 1)].out.sum()),
+                         next_stop_lower_ring=int(x.dest.isin(c["lower"]).sum()), next_stop_glu=int(x.dest.isin(c["glu"]).sum()),
+                         exit=int(x.out.sum()), pct_next_stop_lower_ring=round(100 * x.dest.isin(c["lower"]).mean(), 2),
+                         pct_next_stop_glu=round(100 * x.dest.isin(c["glu"]).mean(), 2), pct_exit=round(100 * x.out.mean(), 2)))
     pd.DataFrame(rows).to_csv(os.path.join(out, "S05d_trips_from_glu_by_load_outcome.csv"), index=False)
 
 
@@ -640,7 +644,7 @@ def main():
         print(f"  {name} ..."); f()
     print("  trips from Glu ..."); T = glu_trips(fr, vi, c)
     s05_s06_trips(T, a.out_dir)
-    s05d_trips_outcome(T, a.out_dir)
+    s05d_trips_outcome(T, c, a.out_dir)
     print("  S07 crossing ..."); crossing_table(T, pf, c, a.n_boot, a.out_dir)
     print("  S08 launch ..."); s08_launch(st, pf, a.n_boot, a.out_dir)
     print("  S09-S10 centre ..."); s09_s10_centre(pf, c, a.n_boot, a.out_dir)
