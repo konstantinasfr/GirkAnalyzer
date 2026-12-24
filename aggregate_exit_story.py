@@ -43,6 +43,8 @@ TABLES (in --out_dir)
                                     DN_ring + K_cavity + K_filter), net_all (= every source: K+ of all kinds, both
                                     rings, rest of the protein, all water, Cl-, lipids/PIP2), axial_pos, radial_pos,
                                     n_above; mean, lo, hi
+                                    trips = all / exit / not exit / next stop lower ring / next stop Glu (the last
+                                    three split the S05b trips by what comes next)
     S15_trips_from_lower_ring.csv   trips leaving a lower-ring stop (Asn184, or Asp173 / Asn184), per residue and for
                                     the whole ring, by load at the last frame of the stop: trips, where they end
                                     (exit / lower-ring stop / Glu stop / other) and % exit with its CI
@@ -54,6 +56,10 @@ TABLES (in --out_dir)
                                     by outcome (reach/no reach x exit/no exit) and load: % crossing the plane, mean radial_pos
     S16b_exit_by_axis_at_ring_plane.csv  trips that cross that plane: exit % by radial_pos bin (0-2, 2-4, 4-6, >6 A),
                                     by load and for all loads, with how many of the exits never touched the lower ring
+    S18_forces_trips_from_glu_by_next_stop.csv  EVERY trip leaving a Glu stop (also those that never touch the lower
+                                    ring), by load when leaving and by what comes next (next stop lower ring / next stop
+                                    Glu / exit / all): forces at the last frame of the Glu stop, at the first frame after
+                                    leaving it, and averaged over the trip's in-cavity frames; same columns as S14
     S17_lower_cavity_by_load.csv    the Glu-to-lower-ring part of the cavity split in two at the midpoint between the
                                     median axial_pos of Glu-ring stops and of lower-ring stops: % of in-cavity frames
                                     in the lower half, by load, for all frames, frames at a stop and frames between stops
@@ -339,6 +345,50 @@ def s17_lower_cavity(T, pf, c, n_boot, out):
     pd.DataFrame(rows).to_csv(os.path.join(out, "S17_lower_cavity_by_load.csv"), index=False)
 
 
+def s18_trips_by_next_stop(T, pf, c, n_boot, out):
+    """Forces on every trip leaving a Glu stop, split by what comes next: lower-ring stop, Glu stop, exit."""
+    s = c["stride"]
+    base = ["Glu_ring", "DN_ring", "K_cavity", "K_filter", "K_all", "axial_pos", "radial_pos", "n_above"]
+    P = pf[["run", "event", "frame", "in_cavity"] + base + [g for g in ALL_GROUPS if g not in base]].copy()
+    P["sum_rings_K"] = P.Glu_ring + P.DN_ring + P.K_cavity + P.K_filter
+    P["net_all"] = P[ALL_GROUPS].sum(axis=1)
+    cols = base[:5] + ["sum_rings_K", "net_all"] + base[5:]
+    G = {k: g.sort_values("frame") for k, g in P.groupby(["run", "event"])}
+    X = T.dropna(subset=["load_at_leave"]).copy()
+    X["next"] = np.where(X.out == 1, "exit", np.where(X.dest.isin(c["lower"]), "next stop lower ring",
+                                                       np.where(X.dest.isin(c["glu"]), "next stop Glu", "other")))
+    recs = []
+    for t in X.itertuples():
+        g = G.get((t.run, t.event))
+        if g is None:
+            continue
+        r = dict(run=t.run, load=int(t.load_at_leave), next=t.next)
+        at = g[g.frame == t.glu_end * s]
+        aft = g[(g.frame > t.glu_end * s) & (g.frame < t.stop_at * s)]
+        trip = aft[aft.in_cavity == 1]
+        for tag, z in [("glu", at.head(1)), ("first", aft.head(1)), ("trip", trip)]:
+            for k in cols:
+                r[f"{k}@{tag}"] = z[k].mean() if len(z) else np.nan
+        recs.append(r)
+    d = pd.DataFrame(recs)
+    where = [("glu", "at Glu (last frame of the stop)"), ("first", "first frame after leaving"),
+             ("trip", "mean over the trip (in-cavity frames)")]
+    fn = lambda z: {f"{k}@{t}": z[f"{k}@{t}"].mean() for k in cols for t, _ in where}
+    rows = []
+    for load, x in [(l, g) for l, g in d.groupby("load")] + [("all loads", d)]:
+        for grp, y in [("all", x)] + [(n, x[x.next == n]) for n in ["next stop lower ring", "next stop Glu", "exit"]]:
+            if not len(y):
+                continue
+            b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
+            for t, lab in where:
+                row = dict(load=load, trips=grp, n=int(y[f"K_all@{t}"].notna().sum()), runs=y.run.nunique(), where=lab)
+                for k in cols:
+                    v, lo, hi = b[f"{k}@{t}"]
+                    row[k], row[f"{k}_lo"], row[f"{k}_hi"] = round(v, 3), round(lo, 3), round(hi, 3)
+                rows.append(row)
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S18_forces_trips_from_glu_by_next_stop.csv"), index=False)
+
+
 def crossing_table(T, pf, c, n_boot, out):
     A = T[T.reach == 1].copy()
     A["frame"] = A.sc_frame.astype(int) * c["stride"]
@@ -519,7 +569,7 @@ def s14_glu_vs_lower(T, pf, c, n_boot, out):
     P["sum_rings_K"] = P.Glu_ring + P.DN_ring + P.K_cavity + P.K_filter
     P["net_all"] = P[ALL_GROUPS].sum(axis=1)
     cols = base[:5] + ["sum_rings_K", "net_all"] + base[5:]
-    d = A[["run", "event", "f_glu", "f_low", "load", "out"]]
+    d = A[["run", "event", "f_glu", "f_low", "load", "out", "dest_class"]]
     for tag, f in [("glu", "f_glu"), ("low", "f_low")]:
         d = d.merge(P.rename(columns={"frame": f, **{k: f"{k}@{tag}" for k in cols}}), on=["run", "event", f])
     for k in cols:
@@ -529,7 +579,9 @@ def s14_glu_vs_lower(T, pf, c, n_boot, out):
     fn = lambda z: {f"{k}@{t}": z[f"{k}@{t}"].mean() for k in cols for t, _ in where}
     rows = []
     for load, x in [(int(l), g) for l, g in d.groupby("load")] + [("all loads", d)]:
-        for grp, y in [("all", x), ("exit", x[x.out == 1]), ("not exit", x[x.out == 0])]:
+        for grp, y in [("all", x), ("exit", x[x.out == 1]), ("not exit", x[x.out == 0]),
+                       ("next stop lower ring", x[x.dest_class == "lower-ring stop"]),
+                       ("next stop Glu", x[x.dest_class == "back to Glu"])]:
             if not len(y):
                 continue
             b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
@@ -654,6 +706,7 @@ def main():
     print("  S15 trips from the lower ring ..."); s15_lower_ring(fr, vi, pf, c, a.n_boot, a.out_dir)
     print("  S16 distance from the axis at the lower-ring plane ..."); s16_axis(T, pf, c, a.n_boot, a.out_dir)
     print("  S17 lower half of the cavity by load ..."); s17_lower_cavity(T, pf, c, a.n_boot, a.out_dir)
+    print("  S18 forces on trips from Glu by next stop ..."); s18_trips_by_next_stop(T, pf, c, a.n_boot, a.out_dir)
     print(f"done: tables in {a.out_dir}")
 
 
