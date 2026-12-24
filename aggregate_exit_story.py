@@ -552,6 +552,68 @@ def s19_force_vectors(T, pf, c, n_boot, out, W=None):
     pd.DataFrame(rows).to_csv(os.path.join(out, "S19_force_vectors_trips_from_glu.csv"), index=False)
 
 
+def s19c_force_vectors_lower(fr, vi, pf, c, n_boot, out, W=None):
+    """S19 for trips leaving a lower-ring stop (each residue): whole force of each source along the axis, towards
+    the wall and its size, at the stop, on the first frame after leaving and over the trip, by load and next stop."""
+    s = c["stride"]
+    F = {k: g.set_index("frame") for k, g in fr.groupby(["run", "event"])}
+    trips = []
+    for k, st in vi.groupby(["run", "event"]):
+        st = st.reset_index(drop=True); x = F.get(k)
+        if x is None:
+            continue
+        for n, v in st.iterrows():
+            res = res_of(v.site)
+            if res not in c["lower"] or v.end not in x.index:
+                continue
+            nxt = st.iloc[n + 1] if n + 1 < len(st) else None
+            dest = "Exit" if nxt is None else res_of(nxt.site)
+            trips.append(dict(run=k[0], event=k[1], residue=res, stop_end=int(v.end), load=int(x.loc[v.end, "load"]),
+                              stop_at=int(nxt.start if nxt is not None else x.index.max() + 1), dest=dest,
+                              next="exit" if dest == "Exit" else "next stop Glu" if dest in c["glu"] else
+                              f"next stop {dest}" if dest in c["lower"] else "other"))
+    X = pd.DataFrame(trips)
+    W = force_vectors_frame(pf) if W is None else W
+    P = pd.concat([pf[["run", "event", "frame", "in_cavity", "axial_pos", "radial_pos", "n_above"]], W], axis=1)
+    cols = list(W.columns) + ["axial_pos", "radial_pos", "n_above"]
+    G = {k: g.sort_values("frame") for k, g in P.groupby(["run", "event"])}
+    recs = []
+    for t in X.itertuples():
+        g = G.get((t.run, t.event))
+        if g is None:
+            continue
+        r = dict(run=t.run, residue=t.residue, load=t.load, next=t.next)
+        at = g[g.frame == t.stop_end * s]
+        aft = g[(g.frame > t.stop_end * s) & (g.frame < t.stop_at * s)]
+        for tag, z in [("stop", at.head(1)), ("first", aft.head(1)), ("trip", aft[aft.in_cavity == 1])]:
+            for k in cols:
+                r[f"{k}@{tag}"] = z[k].mean() if len(z) else np.nan
+        recs.append(r)
+    d = pd.DataFrame(recs)
+    where = [("stop", "at the stop (last frame)"), ("first", "first frame after leaving"),
+             ("trip", "mean over the trip (in-cavity frames)")]
+    fn = lambda z: {f"{k}@{t}": z[f"{k}@{t}"].mean() for k in cols for t, _ in where}
+    nexts = ["next stop Glu"] + [f"next stop {r}" for r in c["lower"]] + ["exit"]
+    rows = []
+    for res in [r for r in c["lower"] if r in set(d.residue)]:
+        x0 = d[d.residue == res]
+        for load, x in [(int(l), g) for l, g in x0.groupby("load")] + [("all loads", x0)]:
+            for grp, y in [("all", x)] + [(n, x[x.next == n]) for n in nexts]:
+                if not len(y):
+                    continue
+                b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
+                for t, lab in where:
+                    row = dict(from_residue=res, load=load, trips=grp, n=int(y[f"K_ions_mag@{t}"].notna().sum()),
+                               runs=y.run.nunique(), where=lab)
+                    for k in cols:
+                        v, lo, hi = b[f"{k}@{t}"]
+                        name = "pct_K_wins" if k == "K_wins" else k
+                        sc = 100 if k == "K_wins" else 1
+                        row[name], row[f"{name}_lo"], row[f"{name}_hi"] = round(sc * v, 3), round(sc * lo, 3), round(sc * hi, 3)
+                    rows.append(row)
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S19c_force_vectors_trips_from_lower_ring.csv"), index=False)
+
+
 def s20_same_depth(T, pf, c, n_boot, out, W=None):
     """Moving-frame forces of trips from Glu, compared between outcomes at the same load and the same depth."""
     s = c["stride"]
@@ -961,6 +1023,7 @@ def main():
     print("  S18 forces on trips from Glu by next stop ..."); s18_trips_by_next_stop(T, pf, c, a.n_boot, a.out_dir)
     print("  S19 whole force vectors on trips from Glu ..."); W = force_vectors_frame(pf)
     s19_force_vectors(T, pf, c, a.n_boot, a.out_dir, W)
+    print("  S19c whole force vectors on trips from the lower ring ..."); s19c_force_vectors_lower(fr, vi, pf, c, a.n_boot, a.out_dir, W)
     print("  S20 moving-frame forces at the same depth ..."); s20_same_depth(T, pf, c, a.n_boot, a.out_dir, W)
     print(f"done: tables in {a.out_dir}")
 
