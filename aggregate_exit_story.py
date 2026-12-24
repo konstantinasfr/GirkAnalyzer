@@ -70,6 +70,15 @@ TABLES (in --out_dir)
                                     K_filter, the repulsion), net_all (every atom). pct_K_wins = % of frames where the
                                     K+ force is larger than the residue force; cos_res_K = cosine of the angle between
                                     them (-1 = opposite)
+    S20_moving_forces_same_depth.csv  every moving (between-stop, in-cavity) frame of the trips leaving a Glu stop,
+                                    by load when leaving, 1 A slice along the axis (axial_pos) and what comes next
+                                    (next stop Glu / next stop lower ring / exit): frames, trips and the mean of each
+                                    S19 column (whole force of each source: _ax, _rad, _mag; residues, K_ions, net_all;
+                                    pct_K_wins; radial_pos, n_above)
+    S20b_moving_forces_same_depth_diff.csv  the same frames: group A minus group B (exit - next stop Glu, exit - next
+                                    stop lower ring, next stop lower ring - next stop Glu) for every column, matched on
+                                    load only ("same load") and on load and 1 A slice ("same load and depth"); slices
+                                    with >= 3 frames in both groups, weighted by group A's frames; run-bootstrap CI
     S17_lower_cavity_by_load.csv    the Glu-to-lower-ring part of the cavity split in two at the midpoint between the
                                     median axial_pos of Glu-ring stops and of lower-ring stops: % of in-cavity frames
                                     in the lower half, by load, for all frames, frames at a stop and frames between stops
@@ -452,15 +461,14 @@ def force_vectors_frame(pf):
     return pd.DataFrame(out, index=pf.index)
 
 
-def s19_force_vectors(T, pf, c, n_boot, out):
+def s19_force_vectors(T, pf, c, n_boot, out, W=None):
     """S18 with the whole force of each source: along the axis, towards the wall, and its size."""
     s = c["stride"]
-    keep = set()
     X = T.dropna(subset=["load_at_leave"]).copy()
     X["next"] = np.where(X.out == 1, "exit", np.where(X.dest.isin(c["lower"]), "next stop lower ring",
                                                        np.where(X.dest.isin(c["glu"]), "next stop Glu", "other")))
     P = pf[["run", "event", "frame", "in_cavity", "axial_pos", "radial_pos", "n_above"]].copy()
-    W = force_vectors_frame(pf)
+    W = force_vectors_frame(pf) if W is None else W
     P = pd.concat([P, W], axis=1)
     cols = list(W.columns) + ["axial_pos", "radial_pos", "n_above"]
     G = {k: g.sort_values("frame") for k, g in P.groupby(["run", "event"])}
@@ -495,6 +503,94 @@ def s19_force_vectors(T, pf, c, n_boot, out):
                     row[name], row[f"{name}_lo"], row[f"{name}_hi"] = round(sc * v, 3), round(sc * lo, 3), round(sc * hi, 3)
                 rows.append(row)
     pd.DataFrame(rows).to_csv(os.path.join(out, "S19_force_vectors_trips_from_glu.csv"), index=False)
+
+
+def s20_same_depth(T, pf, c, n_boot, out, W=None):
+    """Moving-frame forces of trips from Glu, compared between outcomes at the same load and the same depth."""
+    s = c["stride"]
+    W = force_vectors_frame(pf) if W is None else W
+    P = pd.concat([pf[["run", "event", "frame", "in_cavity", "axial_pos", "radial_pos", "n_above"]], W], axis=1)
+    cols = [k for k in W.columns if k != "cos_res_K"] + ["radial_pos", "n_above", "axial_pos"]
+    G = {k: g for k, g in P.groupby(["run", "event"])}
+    X = T.dropna(subset=["load_at_leave"])
+    parts = []
+    for t in X.itertuples():
+        g = G.get((t.run, t.event))
+        if g is None:
+            continue
+        z = g[(g.frame > t.glu_end * s) & (g.frame < t.stop_at * s) & (g.in_cavity == 1)]
+        if len(z):
+            nxt = "exit" if t.out == 1 else ("next stop lower ring" if t.dest in c["lower"] else
+                                             "next stop Glu" if t.dest in c["glu"] else "other")
+            parts.append(z.assign(load=int(t.load_at_leave), next=nxt, trip=f"{t.run}:{t.event}:{t.glu_end}"))
+    d = pd.concat(parts)
+    d = d[d.next != "other"]
+    d["K_wins"] = 100 * d.K_wins
+    d["zbin"] = pd.cut(d.axial_pos, np.arange(-8, 8.01, 1)).astype(str)
+    # table 1: means per load x slice x outcome
+    rows = []
+    for load, x in [(l, g) for l, g in d.groupby("load")] + [("all loads", d)]:
+        for (zb, nx), y in x.groupby(["zbin", "next"]):
+            r = dict(load=load, depth_slice=zb, trips=nx, frames=len(y), n_trips=y.trip.nunique(), runs=y.run.nunique())
+            r.update({("pct_K_wins" if k == "K_wins" else k): round(y[k].mean(), 3) for k in cols})
+            rows.append(r)
+    t1 = pd.DataFrame(rows)
+    t1["_z"] = t1.depth_slice.str.extract(r"\((-?[\d.]+)").astype(float)
+    t1.sort_values(["load", "_z", "trips"], key=lambda v: v.astype(str) if v.name == "load" else v).drop(columns="_z").to_csv(
+        os.path.join(out, "S20_moving_forces_same_depth.csv"), index=False)
+    # table 2: matched differences
+    comps = [("exit", "next stop Glu"), ("exit", "next stop lower ring"), ("next stop lower ring", "next stop Glu")]
+    loads = sorted(d.load.unique())
+
+    def fn(z):
+        r = {}
+        for keys, tag in [(["load"], "same load"), (["load", "zbin"], "same load and depth")]:
+            m = z.groupby(keys + ["next"])[cols].mean()
+            n = z.groupby(keys + ["next"]).size()
+            for a, b in comps:
+                try:
+                    ma, mb = m.xs(a, level="next"), m.xs(b, level="next")
+                    na, nb = n.xs(a, level="next"), n.xs(b, level="next")
+                except KeyError:
+                    continue
+                idx = ma.index.intersection(mb.index)
+                idx = idx[(na.reindex(idx) >= 3).to_numpy() & (nb.reindex(idx) >= 3).to_numpy()]
+                if not len(idx):
+                    continue
+                diff, w = ma.loc[idx] - mb.loc[idx], na.loc[idx].astype(float)
+                lv = idx.get_level_values("load") if isinstance(idx, pd.MultiIndex) else idx
+                for load in loads + ["all loads"]:
+                    sel = np.ones(len(idx), bool) if load == "all loads" else (np.asarray(lv) == load)
+                    if not sel.any():
+                        continue
+                    for k in cols:
+                        dv = diff[k].to_numpy()[sel]; ww = w.to_numpy()[sel]; ok = np.isfinite(dv)
+                        if ok.any():
+                            r[(load, f"{a} minus {b}", tag, k)] = float(np.average(dv[ok], weights=ww[ok]))
+        return r
+    b = boot(d, fn, n_boot)
+    rows = {}
+    for (load, comp, tag, k), (v, lo, hi) in b.items():
+        key = (load, comp, tag)
+        rr = rows.setdefault(key, dict(load=load, comparison=comp, matched_on=tag))
+        name = "pct_K_wins" if k == "K_wins" else k
+        rr[name], rr[f"{name}_lo"], rr[f"{name}_hi"] = round(v, 3), round(lo, 3), round(hi, 3)
+    cnt = d.groupby(["load", "next"]).agg(frames=("trip", "size"), n_trips=("trip", "nunique"))
+    out_rows = []
+    for (load, comp, tag), rr in rows.items():
+        a, bb = comp.split(" minus ")
+        for g, lab in [(a, "A"), (bb, "B")]:
+            if load == "all loads":
+                rr[f"frames_{lab}"] = int(cnt.xs(g, level="next").frames.sum()); rr[f"trips_{lab}"] = int(cnt.xs(g, level="next").n_trips.sum())
+            else:
+                rr[f"frames_{lab}"] = int(cnt.frames.get((load, g), 0)); rr[f"trips_{lab}"] = int(cnt.n_trips.get((load, g), 0))
+        out_rows.append(rr)
+    t2 = pd.DataFrame(out_rows)
+    front = ["load", "comparison", "matched_on", "frames_A", "trips_A", "frames_B", "trips_B"]
+    t2 = t2[front + [c_ for c_ in t2.columns if c_ not in front]]
+    t2["_l"] = t2.load.astype(str)
+    t2.sort_values(["_l", "comparison", "matched_on"]).drop(columns="_l").to_csv(
+        os.path.join(out, "S20b_moving_forces_same_depth_diff.csv"), index=False)
 
 
 def crossing_table(T, pf, c, n_boot, out):
@@ -815,7 +911,9 @@ def main():
     print("  S16 distance from the axis at the lower-ring plane ..."); s16_axis(T, pf, c, a.n_boot, a.out_dir)
     print("  S17 lower half of the cavity by load ..."); s17_lower_cavity(T, pf, c, a.n_boot, a.out_dir)
     print("  S18 forces on trips from Glu by next stop ..."); s18_trips_by_next_stop(T, pf, c, a.n_boot, a.out_dir)
-    print("  S19 whole force vectors on trips from Glu ..."); s19_force_vectors(T, pf, c, a.n_boot, a.out_dir)
+    print("  S19 whole force vectors on trips from Glu ..."); W = force_vectors_frame(pf)
+    s19_force_vectors(T, pf, c, a.n_boot, a.out_dir, W)
+    print("  S20 moving-frame forces at the same depth ..."); s20_same_depth(T, pf, c, a.n_boot, a.out_dir, W)
     print(f"done: tables in {a.out_dir}")
 
 
