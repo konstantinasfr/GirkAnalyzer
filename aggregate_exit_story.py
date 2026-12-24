@@ -53,6 +53,10 @@ TABLES (in --out_dir)
                                     by outcome (reach/no reach x exit/no exit) and load: % crossing the plane, mean radial_pos
     S16b_exit_by_axis_at_ring_plane.csv  trips that cross that plane: exit % by radial_pos bin (0-2, 2-4, 4-6, >6 A),
                                     by load and for all loads, with how many of the exits never touched the lower ring
+    S17_lower_cavity_by_load.csv    the Glu-to-lower-ring part of the cavity split in two at the midpoint between the
+                                    median axial_pos of Glu-ring stops and of lower-ring stops: % of in-cavity frames
+                                    in the lower half, by load, for all frames, frames at a stop and frames between stops
+                                    (moving); plus % of trips leaving a Glu stop that go below the midpoint
 Tables written elsewhere that the story also uses:
     stop_forces_by_load.csv (escape / depart_last rows: cavity, filter and total K+ push by load),
     stop_forces_move_vs_escape.csv (share of trips reaching the exit-level push), stop_forces_launch_matched.csv
@@ -295,6 +299,40 @@ def s16_axis(T, pf, c, n_boot, out):
                              exits_no_ring_contact=int(((y.out == 1) & (y.reach == 0)).sum()),
                              pct_exit=round(v, 2), pct_exit_lo=round(lo, 2), pct_exit_hi=round(hi, 2)))
     pd.DataFrame(rows).to_csv(os.path.join(out, "S16b_exit_by_axis_at_ring_plane.csv"), index=False)
+
+
+def s17_lower_cavity(T, pf, c, n_boot, out):
+    """Does the ion spend more time in the lower half of the Glu-to-lower-ring cavity with more K+ in the cavity?"""
+    S = pf[pf.state == "stop"]; r = S.site.map(res_of)
+    zg, zl = S[r.isin(c["glu"])].axial_pos.median(), S[r.isin(c["lower"])].axial_pos.median()
+    zm = (zg + zl) / 2
+    d = pf[pf.in_cavity == 1].copy()
+    d["lower_half"] = (d.axial_pos > zm).astype(float)       # axial_pos grows going down, towards the exit
+    rows = []
+    for frames, x in [("all", d), ("at a stop", d[d.state == "stop"]), ("moving (between stops)", d[d.state == "trip"])]:
+        for load, y in [(int(l), g) for l, g in x.groupby("load")] + [("all loads", x)]:
+            fn = lambda z: {"pct_lower_half": 100 * z.lower_half.mean(), "mean_axial_pos": z.axial_pos.mean()}
+            b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
+            row = dict(measure="frames", frames=frames, load=load, n=len(y), runs=y.run.nunique(), glu_z=round(zg, 2),
+                       lower_z=round(zl, 2), midpoint_z=round(zm, 2))
+            for k, (v, lo, hi) in b.items():
+                row[k], row[f"{k}_lo"], row[f"{k}_hi"] = round(v, 2), round(lo, 2), round(hi, 2)
+            rows.append(row)
+    s = c["stride"]
+    P = {k: g for k, g in d[["run", "event", "frame", "axial_pos"]].groupby(["run", "event"])}
+    went = []
+    for t in T.itertuples():
+        g = P.get((t.run, t.event))
+        went.append(float(g is not None and ((g.frame > t.glu_end * s) & (g.frame < t.stop_at * s) & (g.axial_pos > zm)).any()))
+    X = T.assign(lower_half=went).dropna(subset=["load_at_leave"])
+    for load, y in [(int(l), g) for l, g in X.groupby("load_at_leave")] + [("all loads", X)]:
+        fn = lambda z: {"pct_lower_half": 100 * z.lower_half.mean()}
+        b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
+        v, lo, hi = b["pct_lower_half"]
+        rows.append(dict(measure="trips from a Glu stop", frames="trip", load=load, n=len(y), runs=y.run.nunique(),
+                         glu_z=round(zg, 2), lower_z=round(zl, 2), midpoint_z=round(zm, 2),
+                         pct_lower_half=round(v, 2), pct_lower_half_lo=round(lo, 2), pct_lower_half_hi=round(hi, 2)))
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S17_lower_cavity_by_load.csv"), index=False)
 
 
 def crossing_table(T, pf, c, n_boot, out):
@@ -611,6 +649,7 @@ def main():
     print("  S14 forces at Glu vs at the lower ring ..."); s14_glu_vs_lower(T, pf, c, a.n_boot, a.out_dir)
     print("  S15 trips from the lower ring ..."); s15_lower_ring(fr, vi, pf, c, a.n_boot, a.out_dir)
     print("  S16 distance from the axis at the lower-ring plane ..."); s16_axis(T, pf, c, a.n_boot, a.out_dir)
+    print("  S17 lower half of the cavity by load ..."); s17_lower_cavity(T, pf, c, a.n_boot, a.out_dir)
     print(f"done: tables in {a.out_dir}")
 
 
