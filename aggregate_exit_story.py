@@ -60,6 +60,16 @@ TABLES (in --out_dir)
                                     ring), by load when leaving and by what comes next (next stop lower ring / next stop
                                     Glu / exit / all): forces at the last frame of the Glu stop, at the first frame after
                                     leaving it, and averaged over the trip's in-cavity frames; same columns as S14
+    S19_force_vectors_trips_from_glu.csv  the S18 trips and moments, with the WHOLE force, not only its part along
+                                    the axis. The pore axis and centre are rebuilt in every frame from the x, y, z
+                                    components (axis) and the positions of the ion and the other K+ (centre). For each
+                                    source: _ax = part along the axis (+ = out, towards the HBC), _rad = part along the
+                                    line from the axis to the ion (+ = pushes the ion towards the wall, - = towards the
+                                    axis), _mag = size of the whole force. Sources: Glu_ring, DN_ring, K_cavity,
+                                    K_filter, residues (= Glu_ring + DN_ring, the attraction), K_ions (= K_cavity +
+                                    K_filter, the repulsion), net_all (every atom). pct_K_wins = % of frames where the
+                                    K+ force is larger than the residue force; cos_res_K = cosine of the angle between
+                                    them (-1 = opposite)
     S17_lower_cavity_by_load.csv    the Glu-to-lower-ring part of the cavity split in two at the midpoint between the
                                     median axial_pos of Glu-ring stops and of lower-ring stops: % of in-cavity frames
                                     in the lower half, by load, for all frames, frames at a stop and frames between stops
@@ -389,6 +399,104 @@ def s18_trips_by_next_stop(T, pf, c, n_boot, out):
     pd.DataFrame(rows).to_csv(os.path.join(out, "S18_forces_trips_from_glu_by_next_stop.csv"), index=False)
 
 
+def force_vectors_frame(pf):
+    """Per frame: the pore axis (from the x, y, z components and the axial values of every source), the pore centre
+    (from the axial and radial positions of the ion and the other K+), and for each source the part of its force
+    along the axis, along the axis -> ion line (+ = towards the wall) and its size."""
+    from scipy.optimize import least_squares
+    def pts(sv):
+        o = []
+        for e in str(sv).split(";"):
+            f = e.split(":")
+            if len(f) == 7:
+                o.append((float(f[1]), float(f[2]), float(f[4]), float(f[5]), float(f[6])))
+        return o
+    comp = {"residues": ["Glu_ring", "DN_ring"], "K_ions": ["K_cavity", "K_filter"], "net_all": ALL_GROUPS}
+    src = ["Glu_ring", "DN_ring", "K_cavity", "K_filter"] + list(comp)
+    V = {g: pf[[f"{g}_x", f"{g}_y", f"{g}_z"]].to_numpy(float) for g in ALL_GROUPS}
+    for k, gs in comp.items():
+        V[k] = sum(V[g] for g in gs)
+    Fv = np.stack([V[g] for g in ALL_GROUPS], 1)                     # rows x sources x 3
+    Fa = pf[ALL_GROUPS].to_numpy(float)
+    ion = pf[["ion_x", "ion_y", "ion_z"]].to_numpy(float)
+    out = {f"{g}_{t}": np.full(len(pf), np.nan) for g in src for t in ("ax", "rad", "mag")}
+    out["cos_res_K"] = np.full(len(pf), np.nan); out["K_wins"] = np.full(len(pf), np.nan)
+    ax_p, rad_p = pf.axial_pos.to_numpy(float), pf.radial_pos.to_numpy(float)
+    ck, fk = pf.cavity_k.to_numpy(), pf.filter_k.to_numpy()
+    for i in range(len(pf)):
+        a = np.linalg.lstsq(Fv[i], Fa[i], rcond=None)[0]
+        if not np.isfinite(a).all() or np.linalg.norm(a) == 0:
+            continue
+        a /= np.linalg.norm(a)
+        P = np.array([(ax_p[i], rad_p[i], *ion[i])] + pts(ck[i]) + pts(fk[i]))
+        X, za, zr = P[:, 2:5], P[:, 0], P[:, 1]
+        def f(cc):
+            d = X - cc; da = d @ a
+            return np.r_[da - za, np.linalg.norm(d - np.outer(da, a), axis=1) - zr]
+        cc = least_squares(f, (X - np.outer(za, a)).mean(0)).x if len(P) >= 3 else None
+        u = None
+        if cc is not None:
+            d = ion[i] - cc; perp = d - (d @ a) * a
+            if np.linalg.norm(perp) > 0.3:                          # too close to the axis: no wall direction
+                u = perp / np.linalg.norm(perp)
+        for g in src:
+            v = V[g][i]
+            out[f"{g}_ax"][i] = v @ a; out[f"{g}_mag"][i] = np.linalg.norm(v)
+            if u is not None:
+                out[f"{g}_rad"][i] = v @ u
+        r, k = V["residues"][i], V["K_ions"][i]
+        nr, nk = np.linalg.norm(r), np.linalg.norm(k)
+        out["K_wins"][i] = float(nk > nr)
+        if nr > 0 and nk > 0:
+            out["cos_res_K"][i] = (r @ k) / (nr * nk)
+    return pd.DataFrame(out, index=pf.index)
+
+
+def s19_force_vectors(T, pf, c, n_boot, out):
+    """S18 with the whole force of each source: along the axis, towards the wall, and its size."""
+    s = c["stride"]
+    keep = set()
+    X = T.dropna(subset=["load_at_leave"]).copy()
+    X["next"] = np.where(X.out == 1, "exit", np.where(X.dest.isin(c["lower"]), "next stop lower ring",
+                                                       np.where(X.dest.isin(c["glu"]), "next stop Glu", "other")))
+    P = pf[["run", "event", "frame", "in_cavity", "axial_pos", "radial_pos", "n_above"]].copy()
+    W = force_vectors_frame(pf)
+    P = pd.concat([P, W], axis=1)
+    cols = list(W.columns) + ["axial_pos", "radial_pos", "n_above"]
+    G = {k: g.sort_values("frame") for k, g in P.groupby(["run", "event"])}
+    recs = []
+    for t in X.itertuples():
+        g = G.get((t.run, t.event))
+        if g is None:
+            continue
+        r = dict(run=t.run, load=int(t.load_at_leave), next=t.next)
+        at = g[g.frame == t.glu_end * s]
+        aft = g[(g.frame > t.glu_end * s) & (g.frame < t.stop_at * s)]
+        for tag, z in [("glu", at.head(1)), ("first", aft.head(1)), ("trip", aft[aft.in_cavity == 1])]:
+            for k in cols:
+                r[f"{k}@{tag}"] = z[k].mean() if len(z) else np.nan
+        recs.append(r)
+    d = pd.DataFrame(recs)
+    where = [("glu", "at Glu (last frame of the stop)"), ("first", "first frame after leaving"),
+             ("trip", "mean over the trip (in-cavity frames)")]
+    fn = lambda z: {f"{k}@{t}": z[f"{k}@{t}"].mean() for k in cols for t, _ in where}
+    rows = []
+    for load, x in [(l, g) for l, g in d.groupby("load")] + [("all loads", d)]:
+        for grp, y in [("all", x)] + [(n, x[x.next == n]) for n in ["next stop Glu", "next stop lower ring", "exit"]]:
+            if not len(y):
+                continue
+            b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
+            for t, lab in where:
+                row = dict(load=load, trips=grp, n=int(y[f"K_ions_mag@{t}"].notna().sum()), runs=y.run.nunique(), where=lab)
+                for k in cols:
+                    v, lo, hi = b[f"{k}@{t}"]
+                    name = "pct_K_wins" if k == "K_wins" else k
+                    sc = 100 if k == "K_wins" else 1
+                    row[name], row[f"{name}_lo"], row[f"{name}_hi"] = round(sc * v, 3), round(sc * lo, 3), round(sc * hi, 3)
+                rows.append(row)
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S19_force_vectors_trips_from_glu.csv"), index=False)
+
+
 def crossing_table(T, pf, c, n_boot, out):
     A = T[T.reach == 1].copy()
     A["frame"] = A.sc_frame.astype(int) * c["stride"]
@@ -707,6 +815,7 @@ def main():
     print("  S16 distance from the axis at the lower-ring plane ..."); s16_axis(T, pf, c, a.n_boot, a.out_dir)
     print("  S17 lower half of the cavity by load ..."); s17_lower_cavity(T, pf, c, a.n_boot, a.out_dir)
     print("  S18 forces on trips from Glu by next stop ..."); s18_trips_by_next_stop(T, pf, c, a.n_boot, a.out_dir)
+    print("  S19 whole force vectors on trips from Glu ..."); s19_force_vectors(T, pf, c, a.n_boot, a.out_dir)
     print(f"done: tables in {a.out_dir}")
 
 
