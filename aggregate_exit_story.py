@@ -17,6 +17,8 @@ TABLES (in --out_dir)
     S01_last_stop.csv               last residue before exit, % of all ions and of ions that stopped
     S02_stops_by_residue.csv        per residue: stops, % ending in exit, median position
     S03_stops_by_ring_and_load.csv  upper vs lower ring x load: stops, % ending in exit, cavity-K+ push at departure
+    S03b_stops_by_residue_and_load.csv  stops by load and residue: count, share of all stops at that load, % ending in
+                                    exit, cavity and filter K+ push
     S04_touch_after_last_stop.csv   after the last stop: % of ions touching each residue (< 3.5 A, >= 1 frame),
                                     longest consecutive run of lower-ring contact frames
     S05_trips_from_glu.csv          trips leaving a Glu stop, by load: % reaching the lower ring, stay at Glu,
@@ -24,7 +26,8 @@ TABLES (in --out_dir)
     S05d_trips_from_glu_by_load_outcome.csv  all trips leaving a Glu stop, by load when leaving: reach the lower ring,
                                     or not; those that do not reach it split into exit (and how many of those last
                                     only 0-1 site-chain frames, too fast to see a contact) and no exit (next stop at Glu);
-                                    and the simpler split by what comes next: next stop at the lower ring / at Glu / exit
+                                    and the simpler split by what comes next: next stop at the lower ring / at Glu / exit;
+                                    GIRK1/2 also per lower-ring residue (next_stop_D173, next_stop_N184)
     S06_exit_by_ions_above.csv      at the first lower-ring contact of those trips: exit % by load x K+ above
     S07_crossing_out_vs_caught.csv  same trips, first lower-ring contact frame: exit minus caught, same load and
                                     same load + depth; and push per extra K+, exit per push, exit per extra K+
@@ -69,7 +72,7 @@ TABLES (in --out_dir)
                                     K_filter, residues (= Glu_ring + DN_ring, the attraction), K_ions (= K_cavity +
                                     K_filter, the repulsion), net_all (every atom). pct_K_wins = % of frames where the
                                     K+ force is larger than the residue force; cos_res_K = cosine of the angle between
-                                    them (-1 = opposite)
+                                    them (-1 = opposite). GIRK1/2 (S18, S19): also trips = next stop D173 / next stop N184
     S20_moving_forces_same_depth.csv  every moving (between-stop, in-cavity) frame of the trips leaving a Glu stop,
                                     by load when leaving, 1 A slice along the axis (axial_pos) and what comes next
                                     (next stop Glu / next stop lower ring / exit): frames, trips and the mean of each
@@ -195,6 +198,10 @@ def s02_s03_stops(st, c, out):
                                          cavity_K_push=("K_cavity", "mean"), filter_K_push=("K_filter", "mean"),
                                          median_axial_pos=("axial_pos", "median")).round(2).reset_index()
     t.to_csv(os.path.join(out, "S03_stops_by_ring_and_load.csv"), index=False)
+    t = d.groupby(["load", "residue"]).agg(stops=("is_last", "size"), pct_ending_in_exit=("is_last", lambda s: 100 * s.mean()),
+                                           cavity_K_push=("K_cavity", "mean"), filter_K_push=("K_filter", "mean")).reset_index()
+    t["pct_of_stops_at_this_load"] = 100 * t.stops / t.groupby("load").stops.transform("sum")
+    t.round(2).to_csv(os.path.join(out, "S03b_stops_by_residue_and_load.csv"), index=False)
 
 
 def s04_touch_after_last(fr, vi, c, out):
@@ -288,7 +295,9 @@ def s05d_trips_outcome(T, c, out):
                          reach_exit=int(x[(x.reach == 1)].out.sum()),
                          next_stop_lower_ring=int(x.dest.isin(c["lower"]).sum()), next_stop_glu=int(x.dest.isin(c["glu"]).sum()),
                          exit=int(x.out.sum()), pct_next_stop_lower_ring=round(100 * x.dest.isin(c["lower"]).mean(), 2),
-                         pct_next_stop_glu=round(100 * x.dest.isin(c["glu"]).mean(), 2), pct_exit=round(100 * x.out.mean(), 2)))
+                         pct_next_stop_glu=round(100 * x.dest.isin(c["glu"]).mean(), 2), pct_exit=round(100 * x.out.mean(), 2),
+                         **{k: v for res in (c["lower"] if len(c["lower"]) > 1 else []) for k, v in
+                            [(f"next_stop_{res}", int((x.dest == res).sum())), (f"pct_next_stop_{res}", round(100 * (x.dest == res).mean(), 2))]}))
     pd.DataFrame(rows).to_csv(os.path.join(out, "S05d_trips_from_glu_by_load_outcome.csv"), index=False)
 
 
@@ -381,7 +390,7 @@ def s18_trips_by_next_stop(T, pf, c, n_boot, out):
         g = G.get((t.run, t.event))
         if g is None:
             continue
-        r = dict(run=t.run, load=int(t.load_at_leave), next=t.next)
+        r = dict(run=t.run, load=int(t.load_at_leave), next=t.next, dest=t.dest)
         at = g[g.frame == t.glu_end * s]
         aft = g[(g.frame > t.glu_end * s) & (g.frame < t.stop_at * s)]
         trip = aft[aft.in_cavity == 1]
@@ -395,7 +404,8 @@ def s18_trips_by_next_stop(T, pf, c, n_boot, out):
     fn = lambda z: {f"{k}@{t}": z[f"{k}@{t}"].mean() for k in cols for t, _ in where}
     rows = []
     for load, x in [(l, g) for l, g in d.groupby("load")] + [("all loads", d)]:
-        for grp, y in [("all", x)] + [(n, x[x.next == n]) for n in ["next stop lower ring", "next stop Glu", "exit"]]:
+        for grp, y in ([("all", x)] + [(n, x[x.next == n]) for n in ["next stop lower ring", "next stop Glu", "exit"]] +
+                       [(f"next stop {res}", x[x.dest == res]) for res in (c["lower"] if len(c["lower"]) > 1 else [])]):
             if not len(y):
                 continue
             b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
@@ -477,7 +487,7 @@ def s19_force_vectors(T, pf, c, n_boot, out, W=None):
         g = G.get((t.run, t.event))
         if g is None:
             continue
-        r = dict(run=t.run, load=int(t.load_at_leave), next=t.next)
+        r = dict(run=t.run, load=int(t.load_at_leave), next=t.next, dest=t.dest)
         at = g[g.frame == t.glu_end * s]
         aft = g[(g.frame > t.glu_end * s) & (g.frame < t.stop_at * s)]
         for tag, z in [("glu", at.head(1)), ("first", aft.head(1)), ("trip", aft[aft.in_cavity == 1])]:
@@ -490,7 +500,8 @@ def s19_force_vectors(T, pf, c, n_boot, out, W=None):
     fn = lambda z: {f"{k}@{t}": z[f"{k}@{t}"].mean() for k in cols for t, _ in where}
     rows = []
     for load, x in [(l, g) for l, g in d.groupby("load")] + [("all loads", d)]:
-        for grp, y in [("all", x)] + [(n, x[x.next == n]) for n in ["next stop Glu", "next stop lower ring", "exit"]]:
+        for grp, y in ([("all", x)] + [(n, x[x.next == n]) for n in ["next stop Glu", "next stop lower ring", "exit"]] +
+                       [(f"next stop {res}", x[x.dest == res]) for res in (c["lower"] if len(c["lower"]) > 1 else [])]):
             if not len(y):
                 continue
             b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
