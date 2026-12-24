@@ -21,6 +21,9 @@ TABLES (in --out_dir)
                                     longest consecutive run of lower-ring contact frames
     S05_trips_from_glu.csv          trips leaving a Glu stop, by load: % reaching the lower ring, stay at Glu,
                                     where the trips that reach it end (stop at lower ring / back to Glu / exit)
+    S05d_trips_from_glu_by_load_outcome.csv  all trips leaving a Glu stop, by load when leaving: reach the lower ring,
+                                    or not; those that do not reach it split into exit (and how many of those last
+                                    only 0-1 site-chain frames, too fast to see a contact) and no exit (next stop at Glu)
     S06_exit_by_ions_above.csv      at the first lower-ring contact of those trips: exit % by load x K+ above
     S07_crossing_out_vs_caught.csv  same trips, first lower-ring contact frame: exit minus caught, same load and
                                     same load + depth; and push per extra K+, exit per push, exit per extra K+
@@ -45,6 +48,11 @@ TABLES (in --out_dir)
     S15b_forces_lower_ring_stop_vs_after.csv  the same trips: forces at the last frame of the stop, at the first
                                     frame after it, and the difference (same trip), by residue, load and
                                     all / exit / not-exit trips; same columns as S14 (incl. net_all)
+    S16_axis_at_ring_plane.csv      trips leaving a Glu stop: distance from the pore axis (radial_pos, A) at the first
+                                    per-frame row at or below the lower-ring plane (median axial_pos of lower-ring stops),
+                                    by outcome (reach/no reach x exit/no exit) and load: % crossing the plane, mean radial_pos
+    S16b_exit_by_axis_at_ring_plane.csv  trips that cross that plane: exit % by radial_pos bin (0-2, 2-4, 4-6, >6 A),
+                                    by load and for all loads, with how many of the exits never touched the lower ring
 Tables written elsewhere that the story also uses:
     stop_forces_by_load.csv (escape / depart_last rows: cavity, filter and total K+ push by load),
     stop_forces_move_vs_escape.csv (share of trips reaching the exit-level push), stop_forces_launch_matched.csv
@@ -208,7 +216,8 @@ def glu_trips(fr, vi, c):
             h = hit.iloc[0] if len(hit) else (x.loc[nxt.start] if (nxt is not None and dest in c["lower"]
                                                                    and nxt.start in x.index) else None)
             row = dict(run=k[0], event=k[1], glu_end=int(v.end), load_at_leave=int(x.loc[v.end, "load"]) if v.end in x.index else np.nan,
-                       stay_ns=(v.end - v.start + 1) * c["dt_sc"], dest=dest, out=int(dest == "Exit"), reach=int(h is not None))
+                       stay_ns=(v.end - v.start + 1) * c["dt_sc"], dest=dest, out=int(dest == "Exit"), reach=int(h is not None),
+                       stop_at=int(stop_at), trip_frames=len(trip))
             if h is not None:
                 occ = [o for o in str(h.occupied if isinstance(h.occupied, str) else "").split(";") if o]
                 row.update(sc_frame=int(h.frame), load=int(h.load), n_above=h.n_above, n_sf=h.n_sf, n_occ=len(set(occ)),
@@ -233,6 +242,59 @@ def s05_s06_trips(T, out):
     tot.to_csv(os.path.join(out, "S05c_trips_from_glu_totals.csv"), index=False)
     q = A.groupby(["load", "n_above"]).out.agg(n="size", pct_exit=lambda s: 100 * s.mean()).round(1).reset_index()
     q.to_csv(os.path.join(out, "S06_exit_by_ions_above.csv"), index=False)
+
+
+def s05d_trips_outcome(T, out):
+    """Every trip leaving a Glu stop, by load when leaving: reach the lower ring or not, and what the others do."""
+    T = T.dropna(subset=["load_at_leave"])
+    rows = []
+    for load, x in [(int(l), g) for l, g in T.groupby("load_at_leave")] + [("all loads", T)]:
+        n = len(x); nr = x[x.reach == 0]
+        ex, back = nr[nr.out == 1], nr[nr.out == 0]
+        rows.append(dict(load=load, trips=n, reach=int(x.reach.sum()), pct_reach=round(100 * x.reach.mean(), 2),
+                         no_reach_exit=len(ex), pct_no_reach_exit=round(100 * len(ex) / n, 2),
+                         no_reach_exit_0to1_frames=int((ex.trip_frames <= 1).sum()),
+                         no_reach_no_exit=len(back), pct_no_reach_no_exit=round(100 * len(back) / n, 2),
+                         reach_exit=int(x[(x.reach == 1)].out.sum())))
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S05d_trips_from_glu_by_load_outcome.csv"), index=False)
+
+
+def s16_axis(T, pf, c, n_boot, out):
+    """Distance from the pore axis where a trip from Glu first reaches the lower-ring plane."""
+    s = c["stride"]
+    z = pf[(pf.state == "stop") & pf.site.map(res_of).isin(c["lower"])].axial_pos.median()
+    P = {k: g.sort_values("frame") for k, g in pf[["run", "event", "frame", "axial_pos", "radial_pos"]].groupby(["run", "event"])}
+    cr, rc = [], []
+    for t in T.itertuples():
+        g = P.get((t.run, t.event))
+        w = g[(g.frame > t.glu_end * s) & (g.frame < t.stop_at * s) & (g.axial_pos >= z)] if g is not None else []
+        cr.append(int(len(w) > 0)); rc.append(w.radial_pos.iloc[0] if len(w) else np.nan)
+    T = T.dropna(subset=["load_at_leave"]).assign(crosses=pd.Series(cr, index=T.index), r_cross=pd.Series(rc, index=T.index))
+    T["outcome"] = np.select([(T.reach == 1) & (T.out == 1), (T.reach == 1) & (T.out == 0), (T.reach == 0) & (T.out == 1)],
+                             ["reach, exit", "reach, no exit", "no reach, exit"], "no reach, no exit")
+    T["load_at_leave"] = T.load_at_leave.astype(int)
+    rows = []
+    for load, x in [(l, g) for l, g in T.groupby("load_at_leave")] + [("all loads", T)]:
+        for oc, y in x.groupby("outcome"):
+            fn = lambda d: {"pct_cross": 100 * d.crosses.mean(), "radial_pos": d.r_cross.mean()}
+            b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
+            row = dict(load=load, outcome=oc, trips=len(y), runs=y.run.nunique(), crossing=int(y.crosses.sum()), ring_plane_z=round(z, 2))
+            for k, (v, lo, hi) in b.items():
+                row[k], row[f"{k}_lo"], row[f"{k}_hi"] = round(v, 2), round(lo, 2), round(hi, 2)
+            rows.append(row)
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S16_axis_at_ring_plane.csv"), index=False)
+    C = T[T.crosses == 1].copy()
+    C["radial_bin"] = pd.cut(C.r_cross, [0, 2, 4, 6, 50], include_lowest=True, labels=["0-2", "2-4", "4-6", ">6"]).astype(str)
+    rows = []
+    for load, x in [(l, g) for l, g in C.groupby("load_at_leave")] + [("all loads", C)]:
+        for rb, y in x.groupby("radial_bin"):
+            fn = lambda d: {"pct_exit": 100 * d.out.mean()}
+            b = boot(y, fn, n_boot) if y.run.nunique() > 1 else {k: (v, np.nan, np.nan) for k, v in fn(y).items()}
+            v, lo, hi = b["pct_exit"]
+            rows.append(dict(load=load, radial_bin=rb, trips=len(y), runs=y.run.nunique(), exits=int(y.out.sum()),
+                             exits_no_ring_contact=int(((y.out == 1) & (y.reach == 0)).sum()),
+                             pct_exit=round(v, 2), pct_exit_lo=round(lo, 2), pct_exit_hi=round(hi, 2)))
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S16b_exit_by_axis_at_ring_plane.csv"), index=False)
 
 
 def crossing_table(T, pf, c, n_boot, out):
@@ -540,6 +602,7 @@ def main():
         print(f"  {name} ..."); f()
     print("  trips from Glu ..."); T = glu_trips(fr, vi, c)
     s05_s06_trips(T, a.out_dir)
+    s05d_trips_outcome(T, a.out_dir)
     print("  S07 crossing ..."); crossing_table(T, pf, c, a.n_boot, a.out_dir)
     print("  S08 launch ..."); s08_launch(st, pf, a.n_boot, a.out_dir)
     print("  S09-S10 centre ..."); s09_s10_centre(pf, c, a.n_boot, a.out_dir)
@@ -547,6 +610,7 @@ def main():
     print("  S12-S13 entries ..."); s12_s13_entries(fr, ev, c, a.out_dir)
     print("  S14 forces at Glu vs at the lower ring ..."); s14_glu_vs_lower(T, pf, c, a.n_boot, a.out_dir)
     print("  S15 trips from the lower ring ..."); s15_lower_ring(fr, vi, pf, c, a.n_boot, a.out_dir)
+    print("  S16 distance from the axis at the lower-ring plane ..."); s16_axis(T, pf, c, a.n_boot, a.out_dir)
     print(f"done: tables in {a.out_dir}")
 
 
