@@ -301,6 +301,42 @@ def s05d_trips_outcome(T, c, out):
     pd.DataFrame(rows).to_csv(os.path.join(out, "S05d_trips_from_glu_by_load_outcome.csv"), index=False)
 
 
+def s05e_trips_by_residue(fr, vi, c, out):
+    """Every trip leaving a stop, for each stop residue, by load at the last frame of the stop:
+    where the next stop is (each residue, and the Glu ring / lower ring) or exit."""
+    F = {k: g.set_index("frame") for k, g in fr.groupby(["run", "event"])}
+    rec = []
+    for k, st in vi.groupby(["run", "event"]):
+        st = st.reset_index(drop=True); x = F.get(k)
+        if x is None:
+            continue
+        for n, v in st.iterrows():
+            if v.end not in x.index:
+                continue
+            nxt = st.iloc[n + 1] if n + 1 < len(st) else None
+            rec.append(dict(run=k[0], residue=res_of(v.site), load=int(x.loc[v.end, "load"]),
+                            dest="Exit" if nxt is None else res_of(nxt.site)))
+    R = pd.DataFrame(rec)
+    res_all = sorted(set(c["glu"]) | set(c["lower"]))
+    rows = []
+    for res in [r for r in res_all if r in set(R.residue)]:
+        x0 = R[R.residue == res]
+        for load, x in [(int(l), g) for l, g in x0.groupby("load")] + [("all loads", x0)]:
+            row = dict(from_residue=res, load=load, trips=len(x), runs=x.run.nunique())
+            for d in res_all:
+                row[f"next_stop_{d}"] = int((x.dest == d).sum())
+            if len(c["glu"]) > 1:
+                row["next_stop_glu_ring"] = int(x.dest.isin(c["glu"]).sum())
+            if len(c["lower"]) > 1:
+                row["next_stop_lower_ring"] = int(x.dest.isin(c["lower"]).sum())
+            row["next_stop_other"] = int((~x.dest.isin(res_all + ["Exit"])).sum())
+            row["exit"] = int((x.dest == "Exit").sum())
+            for k in [k for k in list(row) if k.startswith("next_stop_") or k == "exit"]:
+                row[f"pct_{k}"] = round(100 * row[k] / len(x), 2)
+            rows.append(row)
+    pd.DataFrame(rows).to_csv(os.path.join(out, "S05e_trips_from_each_residue_by_load.csv"), index=False)
+
+
 def s16_axis(T, pf, c, n_boot, out):
     """Distance from the pore axis where a trip from Glu first reaches the lower-ring plane."""
     s = c["stride"]
@@ -912,6 +948,7 @@ def main():
     print("  trips from Glu ..."); T = glu_trips(fr, vi, c)
     s05_s06_trips(T, a.out_dir)
     s05d_trips_outcome(T, c, a.out_dir)
+    print("  S05e trips from each stop residue ..."); s05e_trips_by_residue(fr, vi, c, a.out_dir)
     print("  S07 crossing ..."); crossing_table(T, pf, c, a.n_boot, a.out_dir)
     print("  S08 launch ..."); s08_launch(st, pf, a.n_boot, a.out_dir)
     print("  S09-S10 centre ..."); s09_s10_centre(pf, c, a.n_boot, a.out_dir)
