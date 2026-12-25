@@ -49,6 +49,12 @@ FIRST-STOP AND STOP-TIME, DEPARTURE and LAST-STOP TABLES sections of this file).
 the tables from the events.csv / visits.csv already there, without rerunning the aggregation:
     python3 aggregate_site_chain.py /path/girk_analyser_results/G12 /path/girk_analyser_results/G2 --numbers_only
 
+SITE CHAIN AT ONE CAVITY LOAD  --at_cavity_k N: first stop, transitions and last stop counted only at
+N K+ in the cavity (the ion + N-1 others), next to the same numbers over all loads, in
+residue_a*b*/tables/at_<N>K/ (from the existing aggregated output; nothing else is rerun):
+    python3 aggregate_site_chain.py /path/girk_analyser_results/G2 --at_cavity_k 4
+    python3 aggregate_site_chain.py /path/girk_analyser_results/G12 --at_cavity_k 5
+
 POOLED EXCHANGE COMPARISON  (after the tables are written) GIRK1 Glu141+Asp173 vs Glu152 of both
 channels, and Glu152 of one channel vs the other, with two-sided Fisher exact tests; also the direct
 exit (no stop in the cavity) of the two channels compared at equal cavity load:
@@ -190,6 +196,11 @@ def main():
     p.add_argument("--group_name", default="by_ligand", help="output subfolder for --groups (default: by_ligand)")
     p.add_argument("--numbers_only", action="store_true",
                    help="only (re)write the tables/ of every residue model from the existing aggregated output")
+    p.add_argument("--at_cavity_k", type=int, nargs="+", default=None,
+                   help="K+ in the cavity counting the ion (e.g. 4 for G2, 5 for G12): write the first-stop, "
+                        "transition and last-stop tables at that load only, in tables/at_<N>K/ "
+                        "(see SITE CHAIN AT ONE CAVITY LOAD); with no other option, only these tables are written "
+                        "from the existing aggregated output")
     p.add_argument("--compare_exchange", nargs=2, metavar=("MODEL_DIR_A", "MODEL_DIR_B"),
                    help="compare the pooled exchange of two residue-model folders (tables/ already written)")
     p.add_argument("--compare_out", default=None, help="output CSV of --compare_exchange")
@@ -201,9 +212,12 @@ def main():
             return
     if not args.bases:
         p.error("give at least one system folder (or --compare_exchange)")
-    if args.numbers_only:
+    if args.numbers_only or args.at_cavity_k:
         for base in args.bases:
-            numbers_only(Path(base))
+            if args.numbers_only:
+                numbers_only(Path(base))
+            if args.at_cavity_k:
+                load_tables_only(Path(base), args.at_cavity_k)
         return
     groups = read_groups(args.groups, args.group_col) if args.groups else {}
     starts = None
@@ -914,6 +928,113 @@ def compare_direct_exit(dir_a, dir_b, out_file=None):
     print(f"  direct-exit comparison -> {out}")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  SITE CHAIN AT ONE CAVITY LOAD  -> <residue model folder>/tables/at_<N>K/   (--at_cavity_k N)
+#   N = K+ in the cavity counting the ion itself (N - 1 other K+): every step is classed by the load
+#   at its own moment, the same counts as in the other tables:
+#     first stop       ions entering the cavity (leaving the SF) with N - 1 other K+ (events.csv sf_count)
+#     transitions      departures from a residue with N - 1 other K+ when leaving (visits.csv above + below)
+#     last stop        exits at that load: the departure from the last stop to the exit with N - 1 other K+,
+#                      plus the direct crossings that entered with N - 1 other K+
+#   first_stop_by_residue.csv / first_stop_by_residue_type.csv   ions, % of the ions entering at N that
+#                      stopped, % of all ions entering at N; the same over all loads for comparison
+#   departures_next_residue.csv     from residue x next residue (or Exit): departures, count, % at N and
+#                      over all loads;  departures_next_residue_matrix.csv  the % at N as a matrix
+#   departures_by_residue_type.csv  the same from residue type to residue type (or Exit)
+#   last_residue_before_exit.csv / last_residue_type_before_exit.csv   exits at N by last stop (or
+#                      direct crossing), % of the exits at N; the same over all exits for comparison
+#   summary.txt        the counts
+# ─────────────────────────────────────────────────────────────────────────────
+def write_load_tables(model_dir, frame_ns, total_k):
+    d = Path(model_dir)
+    e = pd.read_csv(d / "events.csv")
+    v = pd.read_csv(d / "visits.csv")
+    k = int(total_k) - 1
+    out = d / "tables" / f"at_{int(total_k)}K"
+    out.mkdir(parents=True, exist_ok=True)
+    r2 = lambda x: round(float(x), 2)
+    pct = lambda a, b: r2(100 * a / b) if b else float("nan")
+    v["res"] = v.site.map(residue)
+    v["others"] = v["above"] + v["below"]
+    sites = sorted(v.site.unique(), key=_site_order)
+    types = sorted(v.res.unique())
+    e_at = e[e["sf_count"] == k]
+    first = v[v.visit == 0]
+    first_at = first.merge(e_at[["run", "event"]], on=["run", "event"])
+
+    def share(rows_at, rows_all, col, keys, name, n_at, n_all, label_at, label_all, extra=None):
+        rr = []
+        for key in keys:
+            a, b = int((rows_at[col] == key).sum()), int((rows_all[col] == key).sum())
+            rr.append({name: key, f"{label_at}": a, f"pct_{label_at}": pct(a, n_at), f"{label_all}": b,
+                       f"pct_{label_all}": pct(b, n_all)})
+        if extra:
+            rr.append(extra)
+        return pd.DataFrame(rr)
+
+    # first stop: % of the ions that stopped, among the ions entering at N / all ions
+    n_at, n_all = len(first_at), len(first)
+    for col, keys, name, fn in (("site", sites, "residue", "first_stop_by_residue.csv"),
+                                ("res", types, "residue_type", "first_stop_by_residue_type.csv")):
+        t = share(first_at, first, col, keys, name, n_at, n_all, f"ions_entering_with_{k}_other_K", "ions_all_loads")
+        t = t.rename(columns={f"pct_ions_entering_with_{k}_other_K": "pct_of_ions_that_stopped_at_load",
+                              "pct_ions_all_loads": "pct_of_ions_that_stopped_all_loads"})
+        dir_at, dir_all = int((e_at.n_visits == 0).sum()), int((e.n_visits == 0).sum())
+        t = pd.concat([t, pd.DataFrame([{name: "no stop (direct crossing)", f"ions_entering_with_{k}_other_K": dir_at,
+                                         "ions_all_loads": dir_all}])], ignore_index=True)
+        t["pct_of_all_ions_at_load"] = [pct(x, len(e_at)) for x in t[f"ions_entering_with_{k}_other_K"]]
+        t["pct_of_all_ions_all_loads"] = [pct(x, len(e)) for x in t["ions_all_loads"]]
+        t.to_csv(out / fn, index=False)
+
+    # transitions: departures from each residue with N - 1 other K+ when leaving
+    dep = v[v["next_site"].notna()].copy()
+    dep["next_res"] = dep.next_site.map(lambda x: "Exit" if x == "Exit" else residue(x))
+    dep_at = dep[dep["others"] == k]
+    rows = []
+    for s in sites:
+        ga, gl = dep_at[dep_at.site == s], dep[dep.site == s]
+        for t in [x for x in sites if x != s] + ["Exit"]:
+            a, b = int((ga.next_site == t).sum()), int((gl.next_site == t).sum())
+            rows.append({"from_residue": s, "next_residue": t, "departures_at_load": len(ga), "count_at_load": a,
+                         "pct_at_load": pct(a, len(ga)), "departures_all_loads": len(gl), "count_all_loads": b,
+                         "pct_all_loads": pct(b, len(gl))})
+    long = pd.DataFrame(rows)
+    long.to_csv(out / "departures_next_residue.csv", index=False)
+    long.pivot(index="from_residue", columns="next_residue", values="pct_at_load") \
+        .reindex(index=sites, columns=sites + ["Exit"]).to_csv(out / "departures_next_residue_matrix.csv")
+    rows = []
+    for s in types:
+        ga, gl = dep_at[dep_at.res == s], dep[dep.res == s]
+        for t in types + ["Exit"]:
+            a, b = int((ga.next_res == t).sum()), int((gl.next_res == t).sum())
+            rows.append({"from_residue_type": s, "next_residue_type": t, "departures_at_load": len(ga), "count_at_load": a,
+                         "pct_at_load": pct(a, len(ga)), "departures_all_loads": len(gl), "count_all_loads": b,
+                         "pct_all_loads": pct(b, len(gl))})
+    pd.DataFrame(rows).to_csv(out / "departures_by_residue_type.csv", index=False)
+
+    # last stop: exits at the load (last stop -> Exit with N - 1 other K+, plus direct crossings entering at N)
+    last = v.sort_values("visit").groupby(["run", "event"]).tail(1)
+    last = last[last.next_site == "Exit"]
+    last_at = last[last["others"] == k]
+    d_at, d_all = int((e_at.n_visits == 0).sum()), int((e.n_visits == 0).sum())
+    x_at, x_all = len(last_at) + d_at, len(e)
+    for col, keys, name, fn in (("site", sites, "residue", "last_residue_before_exit.csv"),
+                                ("res", types, "residue_type", "last_residue_type_before_exit.csv")):
+        t = share(last_at, last, col, keys, name, x_at, x_all, "exits_at_load", "exits_all_loads",
+                  extra={name: "no stop (direct crossing)", "exits_at_load": d_at, "pct_exits_at_load": pct(d_at, x_at),
+                         "exits_all_loads": d_all, "pct_exits_all_loads": pct(d_all, x_all)})
+        t.to_csv(out / fn, index=False)
+
+    (out / "summary.txt").write_text(
+        f"site chain at {total_k} K+ in the cavity (the ion + {k} other K+); frame {frame_ns:g} ns\n"
+        f"  first stop: {len(e_at)} of {len(e)} permeating ions entered the cavity with {k} other K+; "
+        f"{len(first_at)} of them stopped, {d_at} crossed without a stop\n"
+        f"  transitions: {len(dep_at)} of {len(dep)} departures from a residue left with {k} other K+\n"
+        f"  last stop: {x_at} exits at this load ({len(last_at)} from a last stop, {d_at} direct crossings) "
+        f"of {x_all} exits in all\n")
+    print(f"  tables at {total_k} K+ -> {out}")
+
+
 def numbers_for(folder, frame_ns, title, hold=None):
     """All tables (tables/) in every residue-model subfolder (residue_a*b*...) of folder."""
     for d in sorted(Path(folder).glob("residue_a*b*")):
@@ -940,6 +1061,22 @@ def numbers_only(base):
         numbers_for(tag_dir, dt, f"{base.name} {tag_dir.name}")
         for grp_dir in sorted({m.parent for m in tag_dir.glob("*/*/residue_a*b*")}):  # <group_name>/<group>/
             numbers_for(grp_dir, dt, f"{base.name} {tag_dir.name} group {grp_dir.name}")
+
+
+def load_tables_only(base, ks):
+    """--at_cavity_k: the tables at each load in ks for every aggregated settings folder (and group) of base."""
+    root = base / f"aggregated_{OUT_FOLDER}"
+    if not root.is_dir():
+        print(f"  [SKIP] {root}: not found (run the aggregation first)")
+        return
+    dt0 = FRAME_DURATION.get(base.name.upper(), 0.075)
+    for tag_dir in sorted(d for d in root.iterdir() if d.is_dir()):
+        m = re.search(r"_stride(\d+)$", tag_dir.name)
+        dt = dt0 * (int(m.group(1)) if m else 1)
+        for d in sorted(tag_dir.glob("residue_a*b*")) + sorted(tag_dir.glob("*/*/residue_a*b*")):
+            if d.is_dir() and (d / "visits.csv").exists() and (d / "events.csv").exists():
+                for k in ks:
+                    write_load_tables(d, dt, k)
 
 
 def read_groups(path, col):
