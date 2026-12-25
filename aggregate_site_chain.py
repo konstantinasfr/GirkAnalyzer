@@ -943,6 +943,11 @@ def compare_direct_exit(dir_a, dir_b, out_file=None):
 #   departures_by_residue_type.csv  the same from residue type to residue type (or Exit)
 #   last_residue_before_exit.csv / last_residue_type_before_exit.csv   exits at N by last stop (or
 #                      direct crossing), % of the exits at N; the same over all exits for comparison
+#   handover_exchange_pooled.csv       hand-over (exchange) at the load vs all loads, same rule and groups
+#                      as handover_exchange_pooled.csv (needs tables/handover_exchange_arrivals.csv); an arrival
+#                      is classed by the load of the step that brought the ion there (leaving the SF / the
+#                      previous stop)
+#   handover_exchange_destinations.csv where the displaced K+ went, per arrival residue, at the load and all loads
 #   summary.txt        the counts
 # ─────────────────────────────────────────────────────────────────────────────
 def write_load_tables(model_dir, frame_ns, total_k):
@@ -1024,6 +1029,38 @@ def write_load_tables(model_dir, frame_ns, total_k):
                   extra={name: "no stop (direct crossing)", "exits_at_load": d_at, "pct_exits_at_load": pct(d_at, x_at),
                          "exits_all_loads": d_all, "pct_exits_all_loads": pct(d_all, x_all)})
         t.to_csv(out / fn, index=False)
+
+    # hand-over: arrivals classed by the load of the step that brought the ion there (leaving the SF for the
+    # first stop, leaving the previous stop otherwise); same exchange rule and counts as handover_exchange_*
+    ha = d / "tables" / "handover_exchange_arrivals.csv"
+    if ha.exists():
+        h = pd.read_csv(ha)
+        prev = v[["run", "event", "visit", "others"]].assign(visit=v["visit"] + 1)
+        h = h.merge(prev, on=["run", "event", "visit"], how="left").merge(e[["run", "event", "sf_count"]],
+                                                                            on=["run", "event"], how="left")
+        h["load_in"] = h["others"].where(h["visit"] > 0, h["sf_count"])
+        h["group"] = h["site"].map(exchange_group)
+        rows = []
+        for grp in sorted(h["group"].unique(), key=lambda x: (not x.startswith("GIRK1"), x)):
+            for lab, g in (("at_load", h[(h["group"] == grp) & (h["load_in"] == k)]), ("all_loads", h[h["group"] == grp])):
+                c = exchange_counts(g)
+                n = c["arrivals_with_resident"]
+                rows.append({"group": grp, "loads": lab, **c, "pct_arrivals_with_resident": pct(n, c["arrivals"]),
+                             "pct_exchange_of_arrivals_with_resident": pct(c["exchanges"], n),
+                             "pct_exchange_of_all_arrivals": pct(c["exchanges"], c["arrivals"]),
+                             "pct_left_before": pct(c["resident_left_before"], n),
+                             "pct_left_after": pct(c["resident_left_after"], n)})
+        pd.DataFrame(rows).to_csv(out / "handover_exchange_pooled.csv", index=False)
+        ex = h[h["resident"].notna() & (h["leave_lag_ns"].abs() <= EXCHANGE_NS)].copy()
+        went = ex["resident_went_to"].fillna("").astype(str)
+        ex["went"] = went.where(went != "", ex["resident_went"].fillna("").astype(str))
+        rows = []
+        for lab, g in (("at_load", ex[ex["load_in"] == k]), ("all_loads", ex)):
+            for (site, w), n in g.groupby(["site", "went"]).size().items():
+                rows.append({"arrival_residue": site, "loads": lab, "displaced_ion_went_to": w, "count": int(n),
+                             "exchanges_at_this_residue": int((g["site"] == site).sum()),
+                             "pct_of_exchanges_at_this_residue": pct(int(n), int((g["site"] == site).sum()))})
+        pd.DataFrame(rows).to_csv(out / "handover_exchange_destinations.csv", index=False)
 
     (out / "summary.txt").write_text(
         f"site chain at {total_k} K+ in the cavity (the ion + {k} other K+); frame {frame_ns:g} ns\n"
