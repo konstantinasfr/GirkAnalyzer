@@ -54,6 +54,8 @@ N K+ in the cavity (the ion + N-1 others), next to the same numbers over all loa
 residue_a*b*/tables/at_<N>K/ (from the existing aggregated output; nothing else is rerun):
     python3 aggregate_site_chain.py /path/girk_analyser_results/G2 --at_cavity_k 4
     python3 aggregate_site_chain.py /path/girk_analyser_results/G12 --at_cavity_k 5
+This also writes the EXIT PUSH TABLES (is the exiting ion pushed out by another K+?) over all loads in
+tables/ and at the load in tables/at_<N>K/ (see the EXIT PUSH TABLES section of this file).
 
 POOLED EXCHANGE COMPARISON  (after the tables are written) GIRK1 Glu141+Asp173 vs Glu152 of both
 channels, and Glu152 of one channel vs the other, with two-sided Fisher exact tests; also the direct
@@ -1104,6 +1106,256 @@ def write_load_tables(model_dir, frame_ns, total_k):
     print(f"  tables at {total_k} K+ -> {out}")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  EXIT PUSH TABLES  -> <residue model folder>/tables/  (all loads)  and  tables/at_<N>K/  (--at_cavity_k N)
+#  Is a permeating ion pushed out of the cavity by another K+? Every departure from a stop (visits.csv row)
+#  is an EXIT (next_site = Exit) or a MOVE (to another residue); exits are compared with moves from the
+#  same residue type ("all" = every residue). Direct crossings (no stop) are not departures from a stop
+#  and are left out.
+#   exit_occupancy.csv   per from-residue type x measure: exits with the measure / exits, moves with it /
+#                        moves, %, two-sided Fisher exact p; over all loads also the Cochran-Mantel-Haenszel
+#                        p and the Mantel-Haenszel odds ratio with the load (other K+ in the cavity when
+#                        leaving) as strata, so the exit-vs-move difference is not only a load difference.
+#                        Measures:
+#                          <residue type> occupied   another K+ on a residue of that type at the leave
+#                                                    frame (visits.csv occupied_leave_frame)
+#                          same residue occupied     another K+ on the very residue the ion leaves
+#                          newcomer before/at leaving   another K+ arrives at the residue the ion leaves
+#                                                    in the W frames before the leave frame or at it
+#                                                    (it was not there the frame before; W = ceil(1 ns /
+#                                                    frame), as departures_newcomer_share.csv)
+#                          newcomer only after leaving  the same, but only in the W frames after it
+#                          newcomer within +-W       either (= the flag of departures_newcomer_share.csv)
+#   exit_newest_sf_ion.csv   per from-residue type x exit / move: the newest other permeating ion that had
+#                        left the SF (events_all.csv end_1 <= leave frame) and was still in the cavity
+#                        (end_2 >= leave frame): time since it left the SF (median, quartiles), % of
+#                        departures with such an ion that left the SF within 1 / 2 / 5 ns, and where it
+#                        was at the leave frame (% at each residue type, or not at a residue); on the exit
+#                        rows the Mann-Whitney p (exits vs moves, time since the newest SF ion; departures
+#                        without one ranked last) and the Fisher p of the within-2-ns share; over all loads
+#                        also its CMH p / MH odds ratio with the load as strata
+#   exit_newest_sf_ion_by_load.csv   (all loads only) the same counts per load, exits vs moves
+#   exit_newest_sf_ion_departures.csv   one row per departure
+#   exit_push_tests.txt   the main comparisons in words
+# ─────────────────────────────────────────────────────────────────────────────
+def cmh_test(strata):
+    """Cochran-Mantel-Haenszel chi2 (continuity corrected) p and MH odds ratio for 2x2 tables [[a,b],[c,d]]."""
+    sa = se = sv = num = den = 0.0
+    for a, b, c, d in strata:
+        n = a + b + c + d
+        if n < 2 or (a + b) == 0 or (c + d) == 0 or (a + c) == 0 or (b + d) == 0:
+            continue
+        sa += a
+        se += (a + b) * (a + c) / n
+        sv += (a + b) * (c + d) * (a + c) * (b + d) / (n * n * (n - 1))
+        num += a * d / n
+        den += b * c / n
+    if sv == 0:
+        return float("nan"), float("nan")
+    chi = (abs(sa - se) - 0.5) ** 2 / sv
+    return chi2_sf(chi, 1), (num / den if den else float("inf"))
+
+
+def mann_whitney_p(x, y):
+    """Two-sided Mann-Whitney U p (normal approximation, tie corrected); inf values rank last."""
+    import math
+    nx, ny = len(x), len(y)
+    if nx == 0 or ny == 0:
+        return float("nan")
+    allv = pd.Series(list(x) + list(y), dtype=float)
+    r = allv.rank()
+    u = r.iloc[:nx].sum() - nx * (nx + 1) / 2
+    n = nx + ny
+    ties = allv.value_counts()
+    sd = math.sqrt(nx * ny / 12 * ((n + 1) - float((ties ** 3 - ties).sum()) / (n * (n - 1))))
+    if sd == 0:
+        return float("nan")
+    z = (abs(u - nx * ny / 2) - 0.5) / sd
+    return math.erfc(z / math.sqrt(2))
+
+
+def _exit_push_data(d, frame_ns):
+    """Departures (visits.csv rows with a next site) with load, kind, occupancy, newcomer and newest-SF-ion columns."""
+    import math
+    from collections import defaultdict
+    v = pd.read_csv(d / "visits.csv")
+    v = v[v["next_site"].notna()].copy()
+    v["res"] = v.site.map(residue)
+    v["others"] = v["above"] + v["below"]
+    v["kind"] = np.where(v["next_site"] == "Exit", "exit", "move")
+    col = "occupied_leave_frame" if "occupied_leave_frame" in v else "occupied_leave"
+    v["occ"] = [set(str(o).split(";")) if isinstance(o, str) and o else set() for o in v[col]]
+    w = int(math.ceil(1.0 / frame_ns - 1e-9))
+    pos = defaultdict(dict)                         # (run, frame) -> {ion: residue it occupies}
+    fa = _find_frames_all(d)
+    if fa is not None:
+        f = pd.read_csv(fa, usecols=["run", "frame", "occupants"])
+        f = f[f["run"].isin(v["run"].unique())].dropna().drop_duplicates(["run", "frame", "occupants"])
+        for r, fr, o in f.itertuples(index=False):
+            for tok in str(o).split(";"):
+                if ":" in tok:
+                    site, ion = tok.rsplit(":", 1)
+                    pos[(r, fr)][int(ion)] = site
+    allv = pd.read_csv(d / "visits.csv")
+    for t in allv.itertuples():
+        for fr in range(int(t.start), int(t.end) + 1):
+            pos[(t.run, fr)][int(t.ion_id)] = t.site
+    at = lambda r, site, fr: {i for i, s in pos.get((r, fr), {}).items() if s == site}
+    before, after = [], []
+    for t in v.itertuples():
+        b = a = False
+        for fr in range(int(t.end) - w, int(t.end) + w + 1):
+            new = {i for i in at(t.run, t.site, fr) - at(t.run, t.site, fr - 1) if i != t.ion_id}
+            if new:
+                if fr <= t.end:
+                    b = True
+                else:
+                    a = True
+        before.append(b)
+        after.append(a and not b)
+    v["nc_before"], v["nc_after_only"] = before, after
+    v["nc_any"] = v["nc_before"] | v["nc_after_only"]
+    # newest other permeating ion out of the SF and still in the cavity at the leave frame
+    ea = None
+    for up in (d.parent, d.parent.parent.parent):
+        if (up / "events_all.csv").exists():
+            ea = pd.read_csv(up / "events_all.csv")
+            break
+    if ea is None:
+        ea = pd.read_csv(d / "events.csv")
+    if "starts_at_frame0" in ea:
+        ea = ea[~ea["starts_at_frame0"].astype(bool)]
+    arr = {r: g[["ion_id", "end_1", "end_2"]].to_numpy() for r, g in ea.groupby("run")}
+    lag, nid, nres = [], [], []
+    for t in v.itertuples():
+        g = arr.get(t.run)
+        best = None
+        if g is not None:
+            m = (g[:, 1] <= t.end) & (g[:, 2] >= t.end) & (g[:, 0] != t.ion_id)
+            if m.any():
+                best = g[m][np.argmax(g[m][:, 1])]
+        if best is None:
+            lag.append(np.inf); nid.append(np.nan); nres.append("none in the cavity")
+        else:
+            lag.append((t.end - best[1]) * frame_ns); nid.append(int(best[0]))
+            s_ = pos.get((t.run, int(t.end)), {}).get(int(best[0]))
+            nres.append(residue(s_) if s_ else "not at a residue")
+    v["newest_lag_ns"], v["newest_ion"], v["newest_at"] = lag, nid, nres
+    return v, w
+
+
+def write_exit_push_tables(model_dir, frame_ns, total_k=None, data=None):
+    d = Path(model_dir)
+    v, w = data if data is not None else _exit_push_data(d, frame_ns)
+    out = d / "tables" if total_k is None else d / "tables" / f"at_{int(total_k)}K"
+    out.mkdir(parents=True, exist_ok=True)
+    if total_k is not None:
+        v = v[v["others"] == int(total_k) - 1]
+    r2 = lambda x: round(float(x), 2)
+    pct = lambda a, b: r2(100 * a / b) if b else float("nan")
+    types = sorted(v.res.unique())
+    froms = types + ["all"]
+    measures = [(f"{t} occupied", lambda g, t=t: g.occ.map(lambda o: any(residue(x) == t for x in o))) for t in types]
+    measures += [("same residue occupied", lambda g: pd.Series([s in o for s, o in zip(g.site, g.occ)], index=g.index)),
+                 ("newcomer before/at leaving", lambda g: g.nc_before),
+                 ("newcomer only after leaving", lambda g: g.nc_after_only),
+                 (f"newcomer within +-{w} frames", lambda g: g.nc_any)]
+    rows, lines = [], []
+    where = f"over all loads" if total_k is None else f"at {total_k} K+ in the cavity (the ion + {int(total_k) - 1} other K+)"
+    lines.append(f"exit push tables {where}; frame {frame_ns:g} ns, W = {w} frames ({w * frame_ns:g} ns)")
+    for fr_ in froms:
+        g = v if fr_ == "all" else v[v.res == fr_]
+        ex, mv = g[g.kind == "exit"], g[g.kind == "move"]
+        for name, fn in measures:
+            fe, fm = fn(ex).astype(bool), fn(mv).astype(bool)
+            a, c = int(fe.sum()), int(fm.sum())
+            row = {"from_residue": fr_, "measure": name, "exits": len(ex), "exits_with": a, "pct_exits": pct(a, len(ex)),
+                   "moves": len(mv), "moves_with": c, "pct_moves": pct(c, len(mv)),
+                   "fisher_p_two_sided": fisher_two_sided(a, len(ex) - a, c, len(mv) - c) if len(ex) and len(mv) else float("nan")}
+            if total_k is None:
+                strata = []
+                for _, gk in g.groupby("others"):
+                    e_, m_ = gk[gk.kind == "exit"], gk[gk.kind == "move"]
+                    ae, cm = int(fn(e_).astype(bool).sum()), int(fn(m_).astype(bool).sum())
+                    strata.append((ae, len(e_) - ae, cm, len(m_) - cm))
+                row["cmh_p_by_load"], row["mh_odds_ratio_by_load"] = cmh_test(strata)
+            rows.append(row)
+    occ_t = pd.DataFrame(rows)
+    for c in [c for c in occ_t if c.endswith("_p_two_sided") or c.endswith("by_load")]:
+        occ_t[c] = occ_t[c].map(lambda x: float(f"{x:.3g}") if pd.notna(x) else x)
+    occ_t.to_csv(out / "exit_occupancy.csv", index=False)
+
+    wins = (1, 2, 5)
+    places = types + ["not at a residue", "none in the cavity"]
+    def newest_row(g, fr_, kind, extra=None):
+        n = len(g)
+        fin = g.newest_lag_ns[np.isfinite(g.newest_lag_ns)]
+        row = {"from_residue": fr_, "kind": kind, **(extra or {}), "departures": n,
+               "with_newest_sf_ion_in_cavity": len(fin),
+               "median_ns_since_newest_left_sf": r2(fin.median()) if len(fin) else float("nan"),
+               "q1_ns": r2(fin.quantile(0.25)) if len(fin) else float("nan"),
+               "q3_ns": r2(fin.quantile(0.75)) if len(fin) else float("nan")}
+        for W in wins:
+            k_ = int((g.newest_lag_ns <= W).sum())
+            row[f"within_{W}ns"], row[f"pct_within_{W}ns"] = k_, pct(k_, n)
+        for pl in places:
+            row[f"pct_newest_at_{pl.replace(' ', '_')}"] = pct(int((g.newest_at == pl).sum()), n)
+        return row
+    nrows = []
+    for fr_ in froms:
+        g = v if fr_ == "all" else v[v.res == fr_]
+        ex, mv = g[g.kind == "exit"], g[g.kind == "move"]
+        re_, rm_ = newest_row(ex, fr_, "exit"), newest_row(mv, fr_, "move")
+        re_["mann_whitney_p_exit_vs_move"] = float(f"{mann_whitney_p(ex.newest_lag_ns, mv.newest_lag_ns):.3g}")
+        a, c = re_["within_2ns"], rm_["within_2ns"]
+        re_["fisher_p_within_2ns"] = float(f"{fisher_two_sided(a, len(ex) - a, c, len(mv) - c):.3g}") if len(ex) and len(mv) else float("nan")
+        if total_k is None:
+            strata = []
+            for _, gk in g.groupby("others"):
+                e_, m_ = gk[gk.kind == "exit"], gk[gk.kind == "move"]
+                ae, cm = int((e_.newest_lag_ns <= 2).sum()), int((m_.newest_lag_ns <= 2).sum())
+                strata.append((ae, len(e_) - ae, cm, len(m_) - cm))
+            cp, orr = cmh_test(strata)
+            re_["cmh_p_within_2ns_by_load"], re_["mh_odds_ratio_within_2ns_by_load"] = float(f"{cp:.3g}"), round(orr, 2)
+        nrows += [re_, rm_]
+    pd.DataFrame(nrows).to_csv(out / "exit_newest_sf_ion.csv", index=False)
+    if total_k is None:
+        lrows = []
+        for fr_ in froms:
+            g = v if fr_ == "all" else v[v.res == fr_]
+            for k_, gk in g.groupby("others"):
+                for kind in ("exit", "move"):
+                    lrows.append(newest_row(gk[gk.kind == kind], fr_, kind, {"other_K_in_cavity": int(k_)}))
+        pd.DataFrame(lrows).to_csv(out / "exit_newest_sf_ion_by_load.csv", index=False)
+    v[["run", "event", "ion_id", "visit", "site", "next_site", "kind", "others", "end", "nc_before", "nc_after_only",
+       "newest_ion", "newest_lag_ns", "newest_at"]].rename(columns={"end": "leave_frame"}) \
+        .to_csv(out / "exit_newest_sf_ion_departures.csv", index=False)
+
+    for fr_ in froms:
+        o = occ_t[occ_t.from_residue == fr_].set_index("measure")
+        nn = [r for r in nrows if r["from_residue"] == fr_]
+        if not len(o) or not o["exits"].iloc[0]:
+            continue
+        lines.append(f"\nfrom {fr_}: {int(o['exits'].iloc[0])} exits vs {int(o['moves'].iloc[0])} moves")
+        for name in o.index:
+            r = o.loc[name]
+            extra = (f"; by load CMH p = {r['cmh_p_by_load']:.3g}, MH OR = {r['mh_odds_ratio_by_load']:.2f}"
+                     if "cmh_p_by_load" in o and pd.notna(r["cmh_p_by_load"]) else "")
+            lines.append(f"  {name}: exits {r['pct_exits']}% vs moves {r['pct_moves']}% "
+                         f"(Fisher p = {r['fisher_p_two_sided']:.3g}{extra})")
+        e_, m_ = nn
+        lines.append(f"  newest SF ion: median {e_['median_ns_since_newest_left_sf']} vs {m_['median_ns_since_newest_left_sf']} ns "
+                     f"since it left the SF (Mann-Whitney p = {e_['mann_whitney_p_exit_vs_move']:.3g}); within 2 ns "
+                     f"{e_['pct_within_2ns']}% vs {m_['pct_within_2ns']}% (Fisher p = {e_['fisher_p_within_2ns']:.3g}"
+                     + (f"; by load CMH p = {e_['cmh_p_within_2ns_by_load']:.3g}, MH OR = {e_['mh_odds_ratio_within_2ns_by_load']}"
+                        if "cmh_p_within_2ns_by_load" in e_ else "") + ")")
+        lines.append("  where the newest SF ion is at the leave frame (exits / moves): " + ", ".join(
+            f"{pl} {e_['pct_newest_at_' + pl.replace(' ', '_')]}/{m_['pct_newest_at_' + pl.replace(' ', '_')]}%"
+            for pl in places))
+    (out / "exit_push_tests.txt").write_text("\n".join(lines) + "\n")
+    print(f"  exit push tables ({where}) -> {out}")
+
+
 def numbers_for(folder, frame_ns, title, hold=None):
     """All tables (tables/) in every residue-model subfolder (residue_a*b*...) of folder."""
     for d in sorted(Path(folder).glob("residue_a*b*")):
@@ -1114,6 +1366,7 @@ def numbers_for(folder, frame_ns, title, hold=None):
                 write_exchange_tables(d, frame_ns, hold)
                 write_last_stop_tables(d, frame_ns)
                 write_direct_exit_tables(d, frame_ns)
+                write_exit_push_tables(d, frame_ns)
 
 
 def numbers_only(base):
@@ -1144,8 +1397,11 @@ def load_tables_only(base, ks):
         dt = dt0 * (int(m.group(1)) if m else 1)
         for d in sorted(tag_dir.glob("residue_a*b*")) + sorted(tag_dir.glob("*/*/residue_a*b*")):
             if d.is_dir() and (d / "visits.csv").exists() and (d / "events.csv").exists():
+                push = _exit_push_data(d, dt)
+                write_exit_push_tables(d, dt, data=push)
                 for k in ks:
                     write_load_tables(d, dt, k)
+                    write_exit_push_tables(d, dt, k, data=push)
 
 
 def read_groups(path, col):
