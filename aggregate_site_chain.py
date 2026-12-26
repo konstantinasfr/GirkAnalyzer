@@ -948,6 +948,8 @@ def compare_direct_exit(dir_a, dir_b, out_file=None):
 #                      is classed by the load of the step that brought the ion there (leaving the SF / the
 #                      previous stop)
 #   handover_exchange_destinations.csv where the displaced K+ went, per arrival residue, at the load and all loads
+#   first_stop_by_subunit.csv / last_subunit_before_exit.csv   the same by subunit, at the load vs the other
+#                      loads;  subunit_tests.txt   GIRK1 vs equal use, equal use, load vs other loads
 #   summary.txt        the counts
 # ─────────────────────────────────────────────────────────────────────────────
 def write_load_tables(model_dir, frame_ns, total_k):
@@ -1061,6 +1063,36 @@ def write_load_tables(model_dir, frame_ns, total_k):
                              "exchanges_at_this_residue": int((g["site"] == site).sum()),
                              "pct_of_exchanges_at_this_residue": pct(int(n), int((g["site"] == site).sum()))})
         pd.DataFrame(rows).to_csv(out / "handover_exchange_destinations.csv", index=False)
+
+    # subunits: first stop (ions that stopped, entering at the load) and last stop (exits from a last stop at the
+    # load), at the load vs the other loads; tests: GIRK1 vs equal use, equal use of the subunits, load vs other loads
+    subs = sorted(v.site.map(subunit).unique(), key=_sub_order)
+    first, first_at = (d.assign(sub=d.site.map(subunit)) for d in (first, first_at))
+    last, last_at = (d.assign(sub=d.site.map(subunit)) for d in (last, last_at))
+    first_oth = first.merge(e[e["sf_count"] != k][["run", "event"]], on=["run", "event"])
+    last_oth = last[last["others"] != k]
+    lines = []
+    for tag, at, oth, fn in (("first stop", first_at, first_oth, "first_stop_by_subunit.csv"),
+                             ("last stop", last_at, last_oth, "last_subunit_before_exit.csv")):
+        rows = []
+        for sb in subs:
+            a, b = int((at["sub"] == sb).sum()), int((oth["sub"] == sb).sum())
+            rows.append({"subunit": sb, "ions_at_load": a, "pct_at_load": pct(a, len(at)),
+                         "ions_other_loads": b, "pct_other_loads": pct(b, len(oth))})
+        pd.DataFrame(rows).to_csv(out / fn, index=False)
+        cnt = at["sub"].value_counts().reindex(subs, fill_value=0)
+        n, m = len(at), len(subs)
+        lines.append(f"{tag} at {total_k} K+: {n} ions that stopped (other loads: {len(oth)})")
+        if "G1" in subs and n:
+            a, b = int(cnt["G1"]), int((oth["sub"] == "G1").sum())
+            lines.append(f"  G1 {a}/{n} = {100*a/n:.1f}% vs {100/m:.0f}% for equal use: exact one-sided binomial "
+                         f"p = {binom_sf(a, n, 1/m):.2e}; other loads {b}/{len(oth)} = {pct(b, len(oth))}%: "
+                         f"two-sided Fisher p = {fisher_two_sided(a, n - a, b, len(oth) - b):.2g}")
+        if m > 1 and n:
+            ex_ = n / m
+            chi = float(((cnt - ex_) ** 2 / ex_).sum())
+            lines.append(f"  equal use of the {m} subunits: chi2 = {chi:.2f}, df = {m-1}, p = {chi2_sf(chi, m-1):.2g}")
+    (out / "subunit_tests.txt").write_text("\n".join(lines) + "\n")
 
     (out / "summary.txt").write_text(
         f"site chain at {total_k} K+ in the cavity (the ion + {k} other K+); frame {frame_ns:g} ns\n"
