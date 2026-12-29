@@ -1125,7 +1125,13 @@ def write_load_tables(model_dir, frame_ns, total_k):
 #                                                    (it was not there the frame before; W = ceil(1 ns /
 #                                                    frame), as departures_newcomer_share.csv)
 #                          newcomer only after leaving  the same, but only in the W frames after it
-#                          newcomer within +-W       either (= the flag of departures_newcomer_share.csv)
+#                          newcomer within +-W       either. Positions: a permeating ion is where its stop
+#                                                    (visits.csv) puts it, other K+ where frames_all.csv
+#                                                    'occupants' puts them; departures_newcomer_share.csv
+#                                                    instead counts an ion at every residue either source
+#                                                    names, so ions flickering between two close residues
+#                                                    (E141/D173) give it a few more newcomers (G12: 994 vs
+#                                                    933 of 2275 departures; G2: 252 vs 244 of 1219)
 #   exit_newest_sf_ion.csv   per from-residue type x exit / move: the newest other permeating ion that had
 #                        left the SF (events_all.csv end_1 <= leave frame) and was still in the cavity
 #                        (end_2 >= leave frame): time since it left the SF (median, quartiles), % of
