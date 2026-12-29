@@ -952,6 +952,9 @@ def compare_direct_exit(dir_a, dir_b, out_file=None):
 #   handover_exchange_destinations.csv where the displaced K+ went, per arrival residue, at the load and all loads
 #   first_stop_by_subunit.csv / last_subunit_before_exit.csv   the same by subunit, at the load vs the other
 #                      loads;  subunit_tests.txt   GIRK1 vs equal use, equal use, load vs other loads
+#   load_vs_other_loads_tests.csv / .txt   every share above (direct crossing, first stop, departures, the
+#                      D173<->E141 shuttle, last stop, hand-over, where the displaced K+ went) at the load vs the
+#                      OTHER loads: two-sided Fisher exact p, odds ratio, Holm-adjusted p over all rows
 #   summary.txt        the counts
 # ─────────────────────────────────────────────────────────────────────────────
 def write_load_tables(model_dir, frame_ns, total_k):
@@ -1037,6 +1040,7 @@ def write_load_tables(model_dir, frame_ns, total_k):
     # hand-over: arrivals classed by the load of the step that brought the ion there (leaving the SF for the
     # first stop, leaving the previous stop otherwise); same exchange rule and counts as handover_exchange_*
     ha = d / "tables" / "handover_exchange_arrivals.csv"
+    h = ex = None
     if ha.exists():
         h = pd.read_csv(ha)
         prev = v[["run", "event", "visit", "others"]].assign(visit=v["visit"] + 1)
@@ -1065,6 +1069,75 @@ def write_load_tables(model_dir, frame_ns, total_k):
                              "exchanges_at_this_residue": int((g["site"] == site).sum()),
                              "pct_of_exchanges_at_this_residue": pct(int(n), int((g["site"] == site).sum()))})
         pd.DataFrame(rows).to_csv(out / "handover_exchange_destinations.csv", index=False)
+
+    # at the load vs the OTHER loads (not all loads, which include this one): two-sided Fisher exact test for
+    # every share above; Holm-adjusted p over all rows of the table
+    tests = []
+    def test(section, item, a, n, b, m):
+        if not n or not m:
+            return
+        orr = (a * (m - b)) / ((n - a) * b) if (n - a) * b else float("inf")
+        tests.append({"section": section, "item": item, "count_at_load": a, "n_at_load": n, "pct_at_load": pct(a, n),
+                      "count_other_loads": b, "n_other_loads": m, "pct_other_loads": pct(b, m),
+                      "odds_ratio": round(orr, 3), "fisher_p_two_sided": fisher_two_sided(a, n - a, b, m - b)})
+    e_ot = e[e["sf_count"] != k]
+    test("entry", "no stop (direct crossing), % of ions", d_at, len(e_at), d_all - d_at, len(e_ot))
+    first_ot = first.merge(e_ot[["run", "event"]], on=["run", "event"])
+    for t in types:
+        test("first stop", f"{t}, % of ions that stopped", int((first_at.res == t).sum()), len(first_at),
+             int((first_ot.res == t).sum()), len(first_ot))
+    dep_ot = dep[dep["others"] != k]
+    for s_ in types:
+        ga, go = dep_at[dep_at.res == s_], dep_ot[dep_ot.res == s_]
+        for t in types + ["Exit"]:
+            test("departures", f"{s_} -> {t}, % of departures from {s_}", int((ga.next_res == t).sum()), len(ga),
+                 int((go.next_res == t).sum()), len(go))
+    if "D173" in types and "E141" in types:
+        pair = lambda g: int((((g.res == "D173") & (g.next_res == "E141")) | ((g.res == "E141") & (g.next_res == "D173"))).sum())
+        test("departures", "D173 <-> E141, % of all departures", pair(dep_at), len(dep_at), pair(dep_ot), len(dep_ot))
+    last_ot = last[last["others"] != k]
+    x_ot = len(last_ot) + (d_all - d_at)
+    for t in types:
+        test("last stop", f"{t}, % of exits", int((last_at.res == t).sum()), x_at, int((last_ot.res == t).sum()), x_ot)
+    test("last stop", "no stop (direct crossing), % of exits", d_at, x_at, d_all - d_at, x_ot)
+    if h is not None:
+        for grp in sorted(h["group"].unique(), key=lambda x: (not x.startswith("GIRK1"), x)):
+            ca, co = exchange_counts(h[(h["group"] == grp) & (h["load_in"] == k)]), \
+                exchange_counts(h[(h["group"] == grp) & (h["load_in"] != k)])
+            test("hand-over", f"{grp}: resident present, % of arrivals", ca["arrivals_with_resident"], ca["arrivals"],
+                 co["arrivals_with_resident"], co["arrivals"])
+            test("hand-over", f"{grp}: exchange, % of arrivals with a resident", ca["exchanges"],
+                 ca["arrivals_with_resident"], co["exchanges"], co["arrivals_with_resident"])
+            test("hand-over", f"{grp}: exchange, % of all arrivals", ca["exchanges"], ca["arrivals"],
+                 co["exchanges"], co["arrivals"])
+        ex["arr_res"], ex["went_res"] = ex["site"].map(residue), ex["went"].map(lambda x: residue(x) if "." in x else x)
+        if {"D173", "E141"} <= set(ex["arr_res"]):
+            for a_, b_ in (("E141", "D173"), ("D173", "E141")):
+                ga, go = ex[(ex.arr_res == a_) & (ex.load_in == k)], ex[(ex.arr_res == a_) & (ex.load_in != k)]
+                test("hand-over", f"arrival at {a_}: displaced K+ went to {b_}, % of exchanges",
+                     int((ga.went_res == b_).sum()), len(ga), int((go.went_res == b_).sum()), len(go))
+            ga, go = ex[ex.arr_res.isin(["D173", "E141"]) & (ex.load_in == k)], ex[ex.arr_res.isin(["D173", "E141"]) & (ex.load_in != k)]
+            part = lambda g: int((((g.arr_res == "E141") & (g.went_res == "D173")) | ((g.arr_res == "D173") & (g.went_res == "E141"))).sum())
+            test("hand-over", "arrival at D173 or E141: displaced K+ went to the partner, % of exchanges",
+                 part(ga), len(ga), part(go), len(go))
+    tt = pd.DataFrame(tests)
+    if len(tt):
+        order = tt["fisher_p_two_sided"].sort_values().index
+        m_, run_max, holm = len(tt), 0.0, {}
+        for i, ix in enumerate(order):
+            run_max = max(run_max, min(1.0, (m_ - i) * tt.at[ix, "fisher_p_two_sided"]))
+            holm[ix] = run_max
+        tt["holm_p"] = pd.Series(holm)
+        for c in ("fisher_p_two_sided", "holm_p"):
+            tt[c] = tt[c].map(lambda x: float(f"{x:.3g}"))
+        tt.to_csv(out / "load_vs_other_loads_tests.csv", index=False)
+        (out / "load_vs_other_loads_tests.txt").write_text(
+            f"at {total_k} K+ ({k} other K+) vs the other loads: two-sided Fisher exact tests; Holm over all "
+            f"{m_} tests\n" + "\n".join(
+                f"  [{r.section}] {r.item}: {r.pct_at_load}% ({r.count_at_load}/{r.n_at_load}) vs {r.pct_other_loads}% "
+                f"({r.count_other_loads}/{r.n_other_loads}), p = {r.fisher_p_two_sided:.3g}, Holm p = {r.holm_p:.3g}"
+                + ("  <- holds after Holm" if r.holm_p < 0.05 else "")
+                for r in tt.sort_values("fisher_p_two_sided").itertuples()) + "\n")
 
     # subunits: first stop (ions that stopped, entering at the load) and last stop (exits from a last stop at the
     # load), at the load vs the other loads; tests: GIRK1 vs equal use, equal use of the subunits, load vs other loads
