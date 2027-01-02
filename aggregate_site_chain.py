@@ -1456,6 +1456,9 @@ def write_exit_push_tables(model_dir, frame_ns, total_k=None, data=None):
 #   water_cavity  cavity water;  protein_rest  the rest of the protein
 #   total_core    cavity K+ + filter K+ + both rings + cavity water;  total_protein  total_core + rest of protein
 #   n_above_K, n_below_K   mean number of other cavity K+ above / below the ion (counts, not forces)
+#   K_at_<residue>  the part of K_cavity from other K+ that occupy that residue (E141, E152, D173, N184: the
+#                 frames_all.csv occupants and the stops of visits.csv, as in the exit push tables), and
+#                 K_at_none from cavity K+ at no residue; n_at_<residue> how many other K+ sit there
 #   axial_pos, radial_pos  the ion's mean position (A; axial + = lower, towards the HBC), because a ring's
 #                 force changes sign as the ion passes its plane
 # K_above and K_below are rebuilt per frame from the per-frame trace (stop_forces_frames_all.csv.gz:
@@ -1531,6 +1534,34 @@ def _k_split(axial, cavity_k):
     return up, down, na, nb
 
 
+def _site_positions(d, runs=None):
+    """(run, site-chain frame) -> {ion: site it occupies}, from frames_all.csv occupants and the visits.csv stops."""
+    from collections import defaultdict
+    pos = defaultdict(dict)
+    fa = _find_frames_all(d)
+    if fa is not None:
+        f = pd.read_csv(fa, usecols=["run", "frame", "occupants"]).dropna()
+        if runs is not None:
+            f = f[f["run"].isin(runs)]
+        for r, fr, o in f.drop_duplicates(["run", "frame", "occupants"]).itertuples(index=False):
+            for tok in str(o).split(";"):
+                if ":" in tok:
+                    site, ion = tok.rsplit(":", 1)
+                    pos[(r, fr)][int(ion)] = site
+    for t in pd.read_csv(d / "visits.csv").itertuples():
+        for fr in range(int(t.start), int(t.end) + 1):
+            pos[(t.run, fr)][int(t.ion_id)] = t.site
+    return pos
+
+
+def _force_sources(df):
+    """FORCE_SOURCES plus the per-residue K+ push and counts present in df."""
+    extra = [(c, f"other cavity K+ at {c[5:]} ({'at no residue' if c.endswith('none') else 'occupying it'})")
+             for c in df.columns if c.startswith("K_at_")]
+    extra += [(c, f"other cavity K+ at {c[5:]} (count)") for c in df.columns if c.startswith("n_at_")]
+    return FORCE_SOURCES + extra
+
+
 def _exit_force_data(model_dir, sf_dir, step):
     """Departures with both moments' forces, or (None, match share) if the stop forces are from other stops."""
     d = Path(model_dir)
@@ -1555,8 +1586,37 @@ def _exit_force_data(model_dir, sf_dir, step):
     tr = tr.merge(v[keys].drop_duplicates(), on=keys)
     split = [_k_split(a, c) for a, c in zip(tr["axial_pos"], tr["cavity_k"])]
     tr["K_above"], tr["K_below"], tr["n_above_K"], tr["n_below_K"] = zip(*split) if split else ([], [], [], [])
+    # the same K+ push split by the residue each other cavity K+ occupies in that frame
+    pos = _site_positions(d, tr["run"].unique())
+    res_all = sorted({residue(s) for s in pd.read_csv(d / "visits.csv", usecols=["site"])["site"]})
+    by_res = {r: [] for r in res_all + ["none"]}
+    n_res = {r: [] for r in res_all}
+    for r_, fr, a_, c_ in zip(tr["run"], tr["frame"], tr["axial_pos"], tr["cavity_k"]):
+        o = pos.get((r_, int(fr) // step), {}) if int(fr) % step == 0 else {}
+        f = dict.fromkeys(by_res, 0.0)
+        n = dict.fromkeys(n_res, 0)
+        if isinstance(c_, str) and c_:
+            for tok in c_.split(";"):
+                p = tok.split(":")
+                if len(p) < 4 or float(p[3]) <= 0:
+                    continue
+                s = o.get(int(p[0]))
+                rr = residue(s) if s else "none"
+                rr = rr if rr in f else "none"
+                f[rr] += COULOMB * (a_ - float(p[1])) / float(p[3]) ** 3
+                if rr in n:
+                    n[rr] += 1
+        for k in by_res:
+            by_res[k].append(f[k])
+        for k in n_res:
+            n_res[k].append(n[k])
+    for k in by_res:
+        tr[f"K_at_{k}"] = by_res[k]
+    for k in n_res:
+        tr[f"n_at_{k}"] = n_res[k]
     tr = tr.rename(columns={"K_cavity": "K_cavity_trace"})
-    add = ["K_above", "K_below", "n_above_K", "n_below_K", "axial_pos", "radial_pos", "K_cavity_trace"]
+    add = ["K_above", "K_below", "n_above_K", "n_below_K", "axial_pos", "radial_pos", "K_cavity_trace"] + \
+          [f"K_at_{k}" for k in by_res] + [f"n_at_{k}" for k in n_res]
 
     def window(rows, state, first):
         w = tr[tr.state == state].merge(rows[keys + ["ref_frame", "n_frames"]].drop_duplicates(keys), on=keys)
@@ -1639,7 +1699,7 @@ def write_exit_force_tables(model_dir, frame_ns, sf_dir, step, total_k=None, dat
             df = df[df["others"] == int(total_k) - 1]
         groups = [(r, df[df.res == r]) for r in sorted(df.res.unique())] + [("all", df)]
         for res, g in groups:
-            for src, meaning in FORCE_SOURCES:
+            for src, meaning in _force_sources(g):
                 if src not in g:
                     continue
                 t = _strat_test(g, src)
@@ -1650,11 +1710,12 @@ def write_exit_force_tables(model_dir, frame_ns, sf_dir, step, total_k=None, dat
         return
     t["holm_p"] = np.nan
     for moment in t.moment.unique():
-        mk = (t.moment == moment) & t["p"].notna() & ~t.source.isin(["n_above_K", "n_below_K", "axial_pos", "radial_pos"])
+        mk = (t.moment == moment) & t["p"].notna() & ~t.source.isin(["n_above_K", "n_below_K", "axial_pos", "radial_pos"]) \
+            & ~t.source.str.startswith("n_at_")
         t.loc[mk, "holm_p"] = holm(t.loc[mk, "p"].to_numpy())
     t.to_csv(out / "exit_forces.csv", index=False, float_format="%.4g")
     if total_k is None:
-        srcs = [s for s, _ in FORCE_SOURCES]
+        srcs = [s for s, _ in _force_sources(data["depart"])]
         bl = []
         for moment, df in data.items():
             for res, g in [(r, df[df.res == r]) for r in sorted(df.res.unique())] + [("all", df)]:
@@ -1679,8 +1740,10 @@ def write_exit_force_tables(model_dir, frame_ns, sf_dir, step, total_k=None, dat
              "exit - move with 95% run-bootstrap CI and permutation p" + (" (both stratified by load)" if total_k is None else ""),
              f"check: K_above + K_below vs K_cavity of the depart rows, median |difference| {chk2.median():.3f}, "
              f"95th percentile {chk2.quantile(0.95):.3f} (cavity K+ positions in the trace are rounded to 0.1 A)", ""]
-    show = ["K_above", "K_below", "K_filter", "Glu_ring", "DN_ring", "water_cavity", "protein_rest", "total_core",
-            "total_protein", "n_above_K", "n_below_K", "axial_pos", "radial_pos"]
+    show = ["K_above", "K_below"] + [s for s, _ in _force_sources(dep) if s.startswith("K_at_")] + \
+           ["K_filter", "Glu_ring", "DN_ring", "water_cavity", "protein_rest", "total_core", "total_protein",
+            "n_above_K", "n_below_K"] + [s for s, _ in _force_sources(dep) if s.startswith("n_at_")] + \
+           ["axial_pos", "radial_pos"]
     for moment in ["depart", "launch"]:
         for res in [r for r in t[t.moment == moment].from_residue.unique()]:
             s = t[(t.moment == moment) & (t.from_residue == res)]
